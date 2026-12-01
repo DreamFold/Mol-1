@@ -348,6 +348,23 @@ class Featurizer(object):
         )
         token_features["restype"] = restype_onehot
 
+        # LOCAL ADDITION (rilango/mol1_gen): the true residue at each designed
+        # position, for the sequence head's cross-entropy.
+        #
+        # `centre_atoms` is already one atom per token and already cropped, so
+        # this lines up with `restype` by construction rather than by a second
+        # indexing step that could drift from it. IGNORE_INDEX everywhere the
+        # position was not designed -- those drop out of the loss instead of
+        # being graded against a residue the model was simply told.
+        #
+        # Absent on every non-design dataset, where the annotation does not
+        # exist and this is a zero-cost no-op.
+        from mol.design.native_sequence import restype_clone_from_centre_atoms
+
+        clone = restype_clone_from_centre_atoms(centre_atoms)
+        if clone is not None:
+            token_features["restype_clone"] = clone
+
         return token_features
 
     def get_chain_perm_features(self) -> dict[str, torch.Tensor]:

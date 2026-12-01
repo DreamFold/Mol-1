@@ -99,6 +99,19 @@ class DataPipeline(object):
                 "resolution", [parser.resolution] * len(atom_array)
             )
 
+            # LOCAL ADDITION (rilango/mol1_gen): carry the native residue of
+            # each designed position into the pickle.
+            #
+            # Data prep rewrites CDR residues to UNK, so the identity the
+            # sequence head must predict is no longer in the structure. It
+            # lives in a sidecar JSON beside the CIF -- and HERE is the only
+            # place that still knows the CIF path, because everything after
+            # this reads the pickle. Attaching it as an AtomArray annotation
+            # means it rides along with no second file to find at train time.
+            from mol.design.native_sequence import attach_native_annotation
+
+            attach_native_annotation(atom_array, mmcif)
+
             tokenizer = AtomArrayTokenizer(atom_array)
             token_array = tokenizer.get_token_array()
             bioassembly_dict["msa_features"] = None

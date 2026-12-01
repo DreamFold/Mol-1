@@ -1,0 +1,86 @@
+# Two-stage CDR design fine-tune on Mol-1 (branch rilango/mol1_gen).
+#
+#   anyscale job submit -f config/anyscale/mol1_gen_train.yaml
+#
+# Runs mol/runner/train.py directly. There is no df-boltzgen submitter on
+# this branch on purpose -- the design work lives in Mol-1, and the one in
+# df-boltzgen is tied to the codebook fork and passes flags this branch does
+# not have.
+#
+# The arm is selected entirely by ARM_FLAGS below. Everything else is held
+# fixed, so two runs differ in exactly the thing being tested -- a lesson from
+# xid 290/292, which looked like a clean A/B and was not.
+name: &job_name mol1-gen-train
+max_retries: 0
+working_dir: '.'
+image_uri: anyscale/image/mol1:1
+
+env_vars:
+  ANYSCALE_JOB_NAME: *job_name
+  MOL_ROOT_DIR: /mnt/shared_storage/.cache/mol1
+  PYTHONPATH: /mnt/user_storage/Projects/Mol-1
+  HF_HUB_CACHE: /mnt/shared_storage/.cache/hf/cache
+  HF_HOME: /mnt/shared_storage/.cache/hf/dataset
+  TRITON_CACHE_DIR: /mnt/shared_storage/.cache/triton
+  TORCHINDUCTOR_CACHE_DIR: /mnt/shared_storage/.cache/torch
+  CUEQ_TRITON_CACHE_DIR: /mnt/shared_storage/.cache/cueq
+  PYTORCH_ALLOC_CONF: expandable_segments:True
+  LAYERNORM_TYPE: torch
+  WANDB_API_KEY: ${WANDB_API_KEY}
+  WANDB_ENTITY: dreamfold
+
+compute_config:
+  cloud: gcp-multiregion-1
+  head_node:
+    instance_type: c3-standard-8
+  worker_nodes:
+    - name: A100-40GB
+      instance_type: a2-highgpu-1g-nvidia-a100-40gb-1
+      min_nodes: 1
+      max_nodes: 1
+      market_type: ON_DEMAND
+  enable_cross_zone_scaling: True
+
+entrypoint: |
+  set -eu
+  cd /mnt/user_storage/Projects/Mol-1
+
+  # Preflight. Each of these has failed silently at least once on this
+  # project, and each costs a cluster-hour to discover at step 500 instead.
+  python3 -c "
+  from mol.design.residue import DESIGN_ATOMS, N_DESIGN_ATOMS
+  assert N_DESIGN_ATOMS == 6, DESIGN_ATOMS
+  from mol.model import lora; from mol.design.sequence_head import SequenceHead
+  print('design fork active:', DESIGN_ATOMS)
+  "
+
+  DATA=/mnt/shared_storage/.cache/mol1/design_data_v3
+  TRAIN_SET=weightedPDB_before210930_v20260101
+
+  python3 mol/runner/train.py \
+    --model_name mol-1-base \
+    --run_name "${RUN_NAME}" \
+    --base_dir /mnt/shared_storage/rlvr_runs \
+    --seed 42 --dtype bf16 \
+    --project mol1-gen --use_wandb true --wandb_id "${DREAMFOLD_XID:-}" \
+    --load_checkpoint_path /mnt/shared_storage/.cache/mol1/checkpoint/mol-1-base.pt \
+    --load_params_only true \
+    --load_strict false \
+    --train_crop_size 384 \
+    --diffusion_batch_size 48 \
+    --max_steps 2000 --warmup_steps 50 \
+    --lr 3e-4 \
+    --ema_decay 0.999 \
+    --ema_mutable_param_keywords lora_ design_sequence_head \
+    --log_interval 10 --checkpoint_interval 500 \
+    --model.N_cycle 4 --sample_diffusion.N_step 20 \
+    --triangle_attention cuequivariance \
+    --triangle_multiplicative cuequivariance \
+    --data.train_sets "${TRAIN_SET}" \
+    --data."${TRAIN_SET}".base_info.bioassembly_dict_dir "${DATA}/bioassembly" \
+    --data."${TRAIN_SET}".base_info.indices_fpath "${DATA}/indices.csv" \
+    --data.msa.enable_prot_msa false \
+    --data.msa.enable_rna_msa false \
+    --data.template.enable_prot_template false \
+    --data.test_sets "" --eval_interval -1 \
+    ${ARM_FLAGS}

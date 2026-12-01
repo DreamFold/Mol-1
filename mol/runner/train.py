@@ -194,6 +194,52 @@ class MolTrainer(object):
         Sets up DistributedDataParallel (DDP) if multiple GPUs are used.
         """
         self.raw_model = Mol(self.configs).to(self.device)
+
+        # LOCAL ADDITION (rilango/mol1_gen): inject LoRA here, not after the
+        # checkpoint load.
+        #
+        # Ordering is forced by this method: it builds the optimizer at the
+        # end (get_optimizer -> get_adamw filters on `requires_grad`,
+        # mol/utils/training.py:44), while try_load_checkpoint runs afterwards
+        # from __init__. Injecting later would hand the optimizer 577M frozen
+        # parameters to allocate state for, and no adapters to train.
+        #
+        # The consequence is that the checkpoint is loaded into a model that
+        # already has adapters, so its keys come back "missing" and
+        # `load_strict` must be false. `_assert_only_expected_missing` narrows
+        # that back down -- see try_load_checkpoint.
+        self.lora_report = None
+        _lora_cfg = getattr(self.configs, "lora", None)
+        if _lora_cfg is not None and getattr(_lora_cfg, "enable", False):
+            from mol.model import lora
+
+            targets = lora.ATTENTION_TARGETS
+            if getattr(_lora_cfg, "targets", "attention") == "attention+transitions":
+                targets = targets + lora.TRANSITION_TARGETS
+            self.lora_report = lora.inject(
+                self.raw_model,
+                lora.LoRAConfig(
+                    r=_lora_cfg.rank,
+                    alpha=_lora_cfg.alpha,
+                    dropout=getattr(_lora_cfg, "dropout", 0.0),
+                    targets=targets,
+                ),
+            )
+            trainable, frozen = lora.mark_only_lora_trainable(self.raw_model)
+            self.print(f"LoRA: {self.lora_report}")
+            self.print(
+                f"LoRA: {lora.trainable_parameter_summary(self.raw_model)} "
+                f"({trainable:,} trainable / {frozen:,} frozen)"
+            )
+            if self.configs.load_strict:
+                raise ValueError(
+                    "lora.enable requires load_strict: false -- the released "
+                    "checkpoint has no adapter weights, so a strict load "
+                    "fails on every lora_A/lora_B key. Pass "
+                    "--load_strict false; the missing keys are then checked "
+                    "individually."
+                )
+
         self.use_ddp = False
         if DIST_WRAPPER.world_size > 1:
             self.print("Using DistributedDataParallel (DDP)")
@@ -329,10 +375,24 @@ class MolTrainer(object):
                     k[len("module.") :]: v for k, v in checkpoint["model"].items()
                 }
 
-            self.model.load_state_dict(
+            _load = self.model.load_state_dict(
                 state_dict=checkpoint["model"],
                 strict=self.configs.load_strict,
             )
+            # LOCAL ADDITION (rilango/mol1_gen). `load_strict: false` is what
+            # lets adapters and the sequence head load at all, but it is a
+            # blunt instrument -- it would equally swallow a genuine
+            # architecture mismatch, which surfaces as a model training badly
+            # for a day rather than as an exception. Narrow it back down to
+            # exactly the keys we knowingly added.
+            if not self.configs.load_strict and _load is not None:
+                from mol.design.sequence_head import check_missing_keys
+
+                check_missing_keys(
+                    [k for k in _load.missing_keys
+                     if not (k.endswith("lora_A") or k.endswith("lora_B"))],
+                    _load.unexpected_keys,
+                )
             if not load_params_only:
                 if not skip_load_optimizer:
                     self.print("Loading optimizer state")

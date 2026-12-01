@@ -45,6 +45,41 @@ basic_configs = {
     "load_checkpoint_path": "",
     "load_ema_checkpoint_path": "",
     "load_strict": True,
+    # LOCAL ADDITION (branch rilango/mol1_gen). Low-rank adapters, so
+    # adaptation never writes to the pretrained weights. See
+    # mol/model/lora.py. Disabled by default.
+    #
+    # `lr` is separate from the top-level learning rate and deliberately
+    # lower. Measured on an earlier run (xid 284) at lr 1e-3, the effective
+    # adapter delta exceeded the weight it modifies on 14 of 445 matrices,
+    # peaking at 18x -- replacement, not adaptation.
+    "lora": {
+        "enable": False,
+        "rank": 16,
+        "alpha": 32.0,
+        "dropout": 0.0,
+        "targets": "attention",      # "attention" | "attention+transitions"
+    },
+    # LOCAL ADDITION (branch rilango/mol1_gen). A classifier that names the
+    # designed residues, so identity does not have to be hidden in geometry.
+    # See mol/design/sequence_head.py. Disabled by default: the released
+    # checkpoint has no weights for it, so enabling it also requires
+    # `load_strict: false` -- narrow that back down with
+    # design.sequence_head.check_missing_keys().
+    "design_sequence_head": {
+        "enable": False,
+        "dropout": 0.0,
+        "label_smoothing": 0.0,
+        # Read invariant features of the GENERATED backbone as well as the
+        # trunk representation. Off: `s` is computed before diffusion, so ten
+        # sampled structures from one input give ten identical sequences. On:
+        # the prediction is per-sample, which is what a design campaign wants.
+        # Costs a head that must run after diffusion, and `coordinate_mini`
+        # (already detached) as its input -- so the sequence loss can never
+        # push the structure around.
+        "use_coordinates": False,
+        "knn": 16,
+    },
     "load_params_only": True,
     "skip_load_step": False,
     "skip_load_optimizer": False,
@@ -338,6 +373,10 @@ loss_configs = {
             "alpha_diffusion": 4.0,
             "alpha_distogram": 3e-2,
             "alpha_bond": 0.0,  # or 1 in finetuning stages
+            # LOCAL ADDITION. Weight of the designed-residue classifier.
+            # Not multiplied by alpha_diffusion -- this is not a diffusion
+            # term; it grades the letter, not the place.
+            "alpha_sequence": 0.0,
             "smooth_lddt": 1.0,  # or 0 in finetuning stages
         },
         "plddt": {

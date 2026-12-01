@@ -145,6 +145,28 @@ class Mol(nn.Module):
         self.linear_no_bias_sinit = LinearNoBias(
             in_features=self.c_s_inputs, out_features=self.c_s
         )
+        # LOCAL ADDITION (rilango/mol1_gen): names the designed residues, so
+        # identity need not be hidden in atom placement. Constructed only
+        # when enabled -- a disabled head must add no state-dict keys, or the
+        # released checkpoint stops loading strictly for everyone.
+        _seq_head_cfg = getattr(configs, "design_sequence_head", None)
+        self.design_sequence_head = None
+        self.design_head_uses_coords = False
+        self.design_head_knn = 16
+        if _seq_head_cfg is not None and getattr(_seq_head_cfg, "enable", False):
+            from mol.design.sequence_head import SequenceHead
+
+            from mol.design.geometry import feature_dim
+
+            self.design_head_uses_coords = getattr(
+                _seq_head_cfg, "use_coordinates", False)
+            self.design_head_knn = getattr(_seq_head_cfg, "knn", 16)
+            self.design_sequence_head = SequenceHead(
+                c_s=self.c_s,
+                dropout=getattr(_seq_head_cfg, "dropout", 0.0),
+                c_geom=(feature_dim(self.design_head_knn)
+                        if self.design_head_uses_coords else 0),
+            )
         self.linear_no_bias_zinit1 = LinearNoBias(
             in_features=self.c_s, out_features=self.c_z
         )
@@ -210,6 +232,40 @@ class Mol(nn.Module):
         if configured is None:
             return fallback
         return configured
+
+
+    def _publish_sequence_logits(
+        self,
+        pred_dict: dict,
+        s: "torch.Tensor",
+        input_feature_dict: dict,
+        coordinate_key: str,
+    ) -> None:
+        """Run the coordinate-reading sequence head, if it is enabled.
+
+        Called after diffusion, because the features come from the structure
+        that was just generated. ``coordinate_key`` selects which one --
+        ``coordinate_mini`` in training (Mol-1 has already detached it, so the
+        sequence loss gets no gradient path into the diffusion module) and
+        ``coordinate`` at inference.
+        """
+        if self.design_sequence_head is None or not self.design_head_uses_coords:
+            return
+        coords = pred_dict.get(coordinate_key)
+        if coords is None:
+            return
+        from mol.design.geometry import features_from_atoms
+        from mol.design.sequence_head import LOGITS_KEY
+
+        geom = features_from_atoms(
+            coords,
+            input_feature_dict["atom_to_token_idx"],
+            input_feature_dict["atom_to_tokatom_idx"],
+            n_token=s.shape[-2],
+            k=self.design_head_knn,
+        )
+        # `s` has no sample axis; geometry does. The head broadcasts.
+        pred_dict[LOGITS_KEY] = self.design_sequence_head(s.unsqueeze(-3), geom)
 
     def get_pairformer_output(
         self,
@@ -585,6 +641,21 @@ class Mol(nn.Module):
             mc_dropout=mc_dropout,
         )
 
+        # LOCAL ADDITION (rilango/mol1_gen): publish designed-residue logits.
+        # Emitted for EVERY token, not only designed ones -- the loss selects
+        # with the design mask, and masking here instead would make the
+        # tensor's shape depend on the batch, which the metrics aggregator
+        # cannot align across steps. No-op when the head is disabled.
+        #
+        # Trunk-only mode runs here. The coordinate-reading mode cannot: `s`
+        # exists before diffusion, the generated structure does not, so that
+        # variant is emitted by _publish_sequence_logits() after sampling.
+        if (self.design_sequence_head is not None
+                and not self.design_head_uses_coords):
+            from mol.design.sequence_head import LOGITS_KEY
+
+            pred_dict[LOGITS_KEY] = self.design_sequence_head(s)
+
         keys_to_delete = []
         for key in input_feature_dict.keys():
             if "template_" in key or key in [
@@ -670,6 +741,9 @@ class Mol(nn.Module):
             enable_efficient_fusion=self.enable_efficient_fusion,
             projected_pair_biases=cache["projected_pair_biases"],
         )
+        # LOCAL ADDITION (rilango/mol1_gen)
+        self._publish_sequence_logits(
+            pred_dict, s, input_feature_dict, "coordinate")
         # These tensors are useful only inside the denoising loop. Drop the
         # request-owned reference before confidence/distogram heads.
         del cache["projected_pair_biases"]
@@ -801,6 +875,21 @@ class Mol(nn.Module):
         log_dict = {}
         pred_dict = {}
 
+        # LOCAL ADDITION (rilango/mol1_gen): publish designed-residue logits.
+        # Emitted for EVERY token, not only designed ones -- the loss selects
+        # with the design mask, and masking here instead would make the
+        # tensor's shape depend on the batch, which the metrics aggregator
+        # cannot align across steps. No-op when the head is disabled.
+        #
+        # Trunk-only mode runs here. The coordinate-reading mode cannot: `s`
+        # exists before diffusion, the generated structure does not, so that
+        # variant is emitted by _publish_sequence_logits() after sampling.
+        if (self.design_sequence_head is not None
+                and not self.design_head_uses_coords):
+            from mol.design.sequence_head import LOGITS_KEY
+
+            pred_dict[LOGITS_KEY] = self.design_sequence_head(s)
+
         cache = dict()
         if self.enable_diffusion_shared_vars_cache:
             cache["pair_z"] = autocasting_disable_decorator(
@@ -863,6 +952,11 @@ class Mol(nn.Module):
             self.diffusion_module.train()
             coordinate_mini.detach_()
             pred_dict["coordinate_mini"] = coordinate_mini
+            # LOCAL ADDITION (rilango/mol1_gen). coordinate_mini is already
+            # detached above, which is the property that keeps the sequence
+            # loss from deforming the structure to suit itself.
+            self._publish_sequence_logits(
+                pred_dict, s, input_feature_dict, "coordinate_mini")
 
             # Permute ground truth to match mini-rollout prediction
             (

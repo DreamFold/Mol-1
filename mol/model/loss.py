@@ -1445,6 +1445,12 @@ class PLDDTLoss(nn.Module):
         return loss
 
 
+# LOCAL ADDITION (rilango/mol1_gen).
+from mol.design.mask import infer_design_mask  # noqa: E402
+from mol.design.sequence_head import LOGITS_KEY as _SEQ_LOGITS_KEY  # noqa: E402
+from mol.design.sequence_head import sequence_loss  # noqa: E402
+
+
 class MolLoss(nn.Module):
     """Aggregation of the various losses"""
 
@@ -1458,6 +1464,15 @@ class MolLoss(nn.Module):
         self.alpha_diffusion = self.configs.loss.weight.alpha_diffusion
         self.alpha_distogram = self.configs.loss.weight.alpha_distogram
         self.alpha_bond = self.configs.loss.weight.alpha_bond
+        # LOCAL ADDITION (rilango/mol1_gen). `.get` so a config written
+        # before this key still loads.
+        self.alpha_sequence = self.configs.loss.weight.get(
+            "alpha_sequence", 0.0
+        )
+        _seq_cfg = getattr(self.configs, "design_sequence_head", None)
+        self.sequence_label_smoothing = (
+            getattr(_seq_cfg, "label_smoothing", 0.0) if _seq_cfg else 0.0
+        )
         self.weight_smooth_lddt = self.configs.loss.weight.smooth_lddt
 
         self.lddt_radius = {
@@ -1474,6 +1489,10 @@ class MolLoss(nn.Module):
             # diffusion
             "mse_loss": self.alpha_diffusion,
             "bond_loss": self.alpha_diffusion * self.alpha_bond,
+            # LOCAL ADDITION. NOT scaled by alpha_diffusion: this grades
+            # the residue letter, not the coordinates, and tying it to
+            # the diffusion weight would couple two unrelated knobs.
+            "sequence_loss": self.alpha_sequence,
             "smooth_lddt_loss": self.alpha_diffusion
             * self.weight_smooth_lddt,  # Different from AF3 appendix eq(6), where smooth_lddt has no weight
             # distogram
@@ -1723,6 +1742,40 @@ class MolLoss(nn.Module):
                     ),
                 }
             )
+            # LOCAL ADDITION (rilango/mol1_gen): designed-residue classifier.
+            #
+            # Registered only when the head actually produced logits AND the
+            # batch designs something, so a folding batch keeps the upstream
+            # loss set unchanged rather than carrying a term that evaluates
+            # to zero. Sits outside the diffusion block's weighting on
+            # purpose -- see loss_weight["sequence_loss"].
+            _seq_logits = pred_dict.get(_SEQ_LOGITS_KEY)
+            if _seq_logits is not None and self.alpha_sequence:
+                _design_tokens = infer_design_mask(feat_dict)
+                _restype = label_dict.get("restype_clone",
+                                          feat_dict.get("restype_clone"))
+                if _design_tokens is None:
+                    pass                      # folding batch: nothing to grade
+                elif _restype is None:
+                    raise ValueError(
+                        "alpha_sequence is set but `restype_clone` is absent, "
+                        "so the true residue of each designed position is "
+                        "unknown. Data prep must record the native identity "
+                        "alongside the structure -- converting a residue to "
+                        "UNK in the CIF destroys it. Raising rather than "
+                        "skipping: a silently-absent loss looks exactly like "
+                        "a loss that is not learning."
+                    )
+                else:
+                    loss_fns["sequence_loss"] = (
+                        lambda logits=_seq_logits, targets=_restype,
+                        mask=_design_tokens: sequence_loss(
+                            logits=logits,
+                            targets=targets,
+                            design_mask=mask,
+                            label_smoothing=self.sequence_label_smoothing,
+                        )
+                    )
             # Distogram Loss
             if "distogram" in pred_dict:
                 loss_fns.update(
