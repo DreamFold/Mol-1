@@ -117,6 +117,49 @@ data_configs = {
         },
         **deepcopy(default_weighted_pdb_configs),
     },
+
+    # For SFT: overfitting test
+    "design_overfit": {
+        "base_info": {
+            "mmcif_dir": os.path.join(MOL_ROOT_DIR, "mmcif"),
+            # the same pickles; only the index is subset
+            "bioassembly_dict_dir": os.path.join(MOL_ROOT_DIR, "design_train/bioassembly"),
+            "indices_fpath": os.path.join(MOL_ROOT_DIR, "design_overfit/indices.csv"),
+            "pdb_list": "",
+            "random_sample_if_failed": False,   # an overfit run must not hide a failure
+            "max_n_token": -1,
+            "use_reference_chains_only": False,
+            "exclusion": {
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_weighted_pdb_configs),
+    },
+
+    # For SFT: antibody CDR design. Prepared by
+    # scripts/prepare_training_data.py, which writes the bioassembly pickles
+    # and an indices.csv carrying the cdr_group and design_role columns the
+    # runtime blanker needs. Named rather than overridden onto
+    # weightedPDB_*, so `train_sets` says which data a run used.
+    "design_train": {
+        "base_info": {
+            "mmcif_dir": os.path.join(MOL_ROOT_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                MOL_ROOT_DIR, "design_train/bioassembly"
+            ),
+            "indices_fpath": os.path.join(MOL_ROOT_DIR, "design_train/indices.csv"),
+            "pdb_list": "",
+            "random_sample_if_failed": True,
+            "max_n_token": -1,
+            "use_reference_chains_only": False,
+            "exclusion": {
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_weighted_pdb_configs),
+    },
     "recentPDB_1536_sample384_0925": {
         "base_info": {
             "mmcif_dir": os.path.join(MOL_ROOT_DIR, "mmcif"),

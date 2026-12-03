@@ -1275,6 +1275,12 @@ def get_datasets(
     logger.info(f"Using train sets {data_config.train_sets}")
     assert len(data_config.train_sets) == len(
         data_config.train_sampler.train_sample_weights
+    ), (
+        f"train_sets has {len(data_config.train_sets)} entries "
+        f"({list(data_config.train_sets)}) but train_sample_weights has "
+        f"{len(data_config.train_sampler.train_sample_weights)} "
+        f"({list(data_config.train_sampler.train_sample_weights)}). "
+        "One weight per train set."
     )
     train_datasets = []
     datapoint_weights = []

@@ -23,7 +23,6 @@ import datetime
 import hashlib
 import logging
 import os
-import time
 from contextlib import nullcontext
 from typing import Any, Dict, Mapping, Tuple
 
@@ -90,11 +89,10 @@ class MolTrainer(object):
         # Add for grad accumulation, it can increase real batch size
         self.iters_to_accumulate = self.configs.iters_to_accumulate
 
-        self.run_name = self.configs.run_name + "_" + time.strftime("%Y%m%d_%H%M%S")
-        run_names = DIST_WRAPPER.all_gather_object(
-            self.run_name if DIST_WRAPPER.rank == 0 else None
-        )
-        self.run_name = [name for name in run_names if name is not None][0]
+        # No timestamp: the run name is the run's identity, so restarting a
+        # run must land in the same directory and find its own checkpoints.
+        # Uniqueness is the caller's job -- the launcher supplies `<xid>_<name>`.
+        self.run_name = self.configs.run_name
         self.run_dir = f"{self.configs.base_dir}/{self.run_name}"
         self.checkpoint_dir = f"{self.run_dir}/checkpoints"
         self.prediction_dir = f"{self.run_dir}/predictions"
@@ -103,12 +101,12 @@ class MolTrainer(object):
         self.error_dir = f"{self.run_dir}/errors"
 
         if DIST_WRAPPER.rank == 0:
-            os.makedirs(self.run_dir)
-            os.makedirs(self.checkpoint_dir)
-            os.makedirs(self.prediction_dir)
-            os.makedirs(self.structure_dir)
-            os.makedirs(self.dump_dir)
-            os.makedirs(self.error_dir)
+            os.makedirs(self.run_dir, exist_ok=True)
+            os.makedirs(self.checkpoint_dir, exist_ok=True)
+            os.makedirs(self.prediction_dir, exist_ok=True)
+            os.makedirs(self.structure_dir, exist_ok=True)
+            os.makedirs(self.dump_dir, exist_ok=True)
+            os.makedirs(self.error_dir, exist_ok=True)
             save_config(
                 self.configs,
                 os.path.join(self.configs.base_dir, self.run_name, "config.yaml"),
@@ -138,6 +136,9 @@ class MolTrainer(object):
                 name=self.run_name,
                 config=vars(self.configs),
                 id=self.configs.wandb_id or None,
+                # With a stable id from the launcher, a restarted run appends
+                # to one chart instead of starting a second one beside it.
+                resume="allow",
             )
         self.train_metric_wrapper = SimpleMetricAggregator(["avg"])
 
@@ -163,7 +164,9 @@ class MolTrainer(object):
         else:
             self.device = torch.device("cpu")
 
-        if DIST_WRAPPER.world_size > 1:
+        # Avoid re-initialising when using Ray process group as Train calls
+        # init_process_group itself before handing control
+        if DIST_WRAPPER.world_size > 1 and not dist.is_initialized():
             timeout_seconds = int(os.environ.get("NCCL_TIMEOUT_SECOND", 600))
             dist.init_process_group(
                 backend="nccl", timeout=datetime.timedelta(seconds=timeout_seconds)
@@ -784,6 +787,14 @@ class MolTrainer(object):
         # of a second and is the only point where the answer is still useful.
         if self.use_ddp:
             assert_replicas_agree(self.model)
+
+        # wandb buffers and syncs in a side process. Under a launcher that
+        # tears the worker down the moment training returns -- Ray Train does
+        # -- an unfinished run loses its last points and stays "running" in
+        # the UI for ever. finish() is the flush.
+        if self.configs.use_wandb and DIST_WRAPPER.rank == 0:
+            self.wandb.finish()
+
         if DIST_WRAPPER.world_size > 1 and dist.is_initialized():
             dist.destroy_process_group()
 

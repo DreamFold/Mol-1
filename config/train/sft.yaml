@@ -1,0 +1,108 @@
+# Base spec for Stage-1 antibody CDR-design SFT.
+name: mol1-sft
+num_workers: 1          # 0 = in-process, no Ray; N = N Ray Train workers
+gpus_per_worker: 1
+
+job:
+  working_dir: .                      # uploaded to the cluster; see excludes
+  # null, not 1: the driver only calls TorchTrainer.fit and does no compute,
+  # and a head node that publishes no CPU resource -- an Anyscale workspace
+  # head does not -- leaves any CPU request PENDING for ever.
+  entrypoint_num_cpus: null
+  # The prepared bioassembly pickles in design_train were written on the head
+  # with biotite 1.7.1, whose BondList pickles carry a `_from_state`
+  # reconstructor. Worker nodes run the image's 1.6.0, which has no such
+  # attribute, so every sample fails to unpickle -- 10 retries deep, where
+  # dataset.py:426 swallows the cause and raises UnboundLocalError instead.
+  # Pinning the readers to the version that wrote the data is the cheap fix;
+  # the alternative is rebuilding the data with the 1.6.0 that
+  # /home/ray/requirements.txt actually pins.
+  pip:
+    - biotite==1.7.1
+  image_uri: null                     # Anyscale only; null = cluster default
+  compute_config: null                # Anyscale only; null = cluster default
+
+env:
+  MOL_ROOT_DIR: /mnt/shared_storage/.cache/mol1
+  # Compile caches on shared storage: every rank reuses one warm cache instead
+  # of each container rebuilding the same kernels on every restart.
+  TRITON_CACHE_DIR: /mnt/shared_storage/.cache/triton
+  TORCHINDUCTOR_CACHE_DIR: /mnt/shared_storage/.cache/torchinductor
+  CUEQ_TRITON_CACHE_DIR: /mnt/shared_storage/.cache/cueq
+  TORCH_EXTENSIONS_DIR: /mnt/shared_storage/.cache/torch_extensions
+  HF_HOME: /mnt/shared_storage/.cache/hf
+  TOKENIZERS_PARALLELISM: "false"
+  # Anyscale's workspace hook (RAY_RUNTIME_ENV_HOOK) injects
+  # /mnt/cluster_storage/.anyscale/requirements.txt as `pip` list into every
+  # actor created from a workspace. This is to skip it.
+  ANYSCALE_SKIP_PYTHON_DEPENDENCY_TRACKING: "1"
+
+flags:
+  # -- identity and bookkeeping
+  project: mol1-sft
+  # run_name is NOT set here: submit_sft.py composes it as <xid>_<name>.
+  base_dir: /mnt/shared_storage/runs/mol1-sft
+  use_wandb: true
+
+  # -- schedule
+  max_steps: 2000
+  eval_interval: 0          # no holdout index yet; see data.test_sets
+  log_interval: 10
+  checkpoint_interval: 200
+  warmup_steps: 50
+
+  # -- what makes this a design run
+  design_sequence_head.enable: true
+  loss.weight.design_sequence: 1.0
+  data.design.enable: true
+  lora.enable: true
+  lora.rank: 16
+  lora.targets: attention
+  lora.lr: 3.0e-4
+
+  data.msa.enable_rna_msa: false
+  # -- MSAs and templates OFF, for two independent reasons.
+  #    TODO Rajesh Ilango: implement the masking fix and re-enable MSAs and templates.
+  #
+  # 1. Correctness. msa[0] and `profile` are built from the NATIVE entity
+  #    sequence (msa_featurizer.py:490), which the runtime blanker never
+  #    touches -- it edits atom_array only. So at a blanked CDR position the
+  #    profile's argmax IS the answer, the sequence head learns to copy it,
+  #    and the loss curve looks BETTER. See docs/sft/ Task 7a; the masking
+  #    fix is not implemented yet, so these must stay off until it is.
+  # 2. enable_rna_msa eagerly loads $MOL_ROOT_DIR/rna_msa/
+  #    rna_sequence_to_pdb_chains.json at construction, which this cache
+  #    does not have -- and an antibody has no RNA to align anyway.
+  data.msa.enable_prot_msa: false
+  data.template.enable_prot_template: false
+
+  # -- new modules add state-dict keys the released checkpoint lacks
+  load_strict: false
+  load_params_only: true
+
+  # -- EMA must cover the new modules or they are evaluated at their init
+  ema_decay: 0.999
+  ema_mutable_param_keywords:
+    - lora_
+    - design_sequence_head
+
+  # -- the data. `design_train` is declared in mol/config/data.py beside the
+  # other datasets, so its paths follow MOL_ROOT_DIR and the run's own config
+  # records WHICH dataset it used rather than a PDB name with overridden
+  # paths underneath it.
+  data.train_sets:
+    - design_train
+  # NO EVAL SET. design_train/indices.csv is the TRAIN split -- none of the
+  # 133 ids in design_train/holdout.txt appear in it -- and no prepared index
+  # exists for the holdout. Mol-1's default test set points at an index this
+  # cache does not have, so leaving it set crashes at the first eval.
+  # Empty test_sets builds no test dataset (dataset.py:1308) and
+  # eval_interval 0 skips the eval branch (train.py:726).
+  # This must be built before any held-out number is quoted.
+  data.test_sets: []
+
+  # -- capacity
+  train_crop_size: 384
+  diffusion_batch_size: 48
+  dtype: bf16
+  model.N_cycle: 4

@@ -1,0 +1,275 @@
+"""
+Resolving, validating and launching a Mol-1 SFT run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+from dfutils.launch import LaunchConfigError, RunSpec, validate
+
+logger = logging.getLogger(__name__)
+
+REPO = Path(__file__).resolve().parents[2]
+
+DEFAULT_SPEC = REPO / "config" / "train" / "sft.yaml"
+
+# Flags whose config default is a list.
+LIST_FLAGS: tuple[str, ...] = (
+    "ema_mutable_param_keywords",
+    "finetune_params_with_substring",
+    "data.train_sets",
+    "data.test_sets",
+)
+
+# `RequiredValue` in mol-1. Needed for Mol-1 trainer to start.
+REQUIRED_FLAGS: tuple[str, ...] = (
+    "project", "run_name", "base_dir", "eval_interval", "log_interval",
+    "max_steps",
+)
+
+# Values that become path components.
+PATH_FLAGS: tuple[str, ...] = ("project", "run_name", "base_dir")
+
+
+def train_fn(config: dict) -> None:
+    """
+    Run Mol-1's own trainer inside whatever worker is calling us.
+    """
+    # Mol-1 reads MOL_ROOT_DIR and the cache locations at import time.
+    for key, value in (config.get("env") or {}).items():
+        os.environ.setdefault(str(key), str(value))
+
+    argv = list(config["argv"])
+    resume = config.get("resume_from")
+    if resume:
+        argv += ["--load_checkpoint_path", str(resume),
+                 "--load_params_only", "false"]
+
+    from mol.runner.train import main  # noqa: PLC0415 -- see docstring
+
+    sys.argv = ["train.py", *argv]
+    main()
+
+
+def known_config_keys() -> set[str]:
+    """Every dotted key Mol-1's generated argparse will accept."""
+    from mol.config.base import configs as configs_base
+    from mol.config.data import data_configs
+
+    def flatten(node: dict, prefix: str = "") -> set[str]:
+        out: set[str] = set()
+        for key, value in node.items():
+            full = f"{prefix}.{key}" if prefix else key
+            out |= flatten(value, full) if isinstance(value, dict) else {full}
+        return out
+
+    return flatten({**configs_base, "data": data_configs})
+
+
+def check_flag_names(flags: dict[str, Any]) -> None:
+    """
+    Every flag must be a real config key.
+    """
+    unknown = sorted(set(flags) - known_config_keys())
+    if unknown:
+        raise LaunchConfigError(
+            f"not Mol-1 config keys: {unknown}. The trainer builds its "
+            f"argparse from the config tree, so these would be rejected as "
+            f"unrecognized arguments once the cluster is already up."
+        )
+
+
+def check_design_consistency(flags: dict[str, Any]) -> None:
+    """
+    Refuse the design misconfigurations that are silent rather than loud.
+
+    Repeating the two cheapest checks here saves a cluster spin-up, and they are
+    the two whose symptom is a healthy-looking loss curve.
+    """
+    def on(key: str) -> bool:
+        return str(flags.get(key, "false")).lower() in ("true", "1", "yes")
+
+    head, lora = on("design_sequence_head.enable"), on("lora.enable")
+    if not (head or lora):
+        return
+
+    if str(flags.get("load_strict", "true")).lower() not in ("false", "0", "no"):
+        raise LaunchConfigError(
+            "design_sequence_head and/or lora add state-dict keys the released "
+            "checkpoint does not have, but load_strict is not false."
+        )
+
+    # The MSA answer-key leak. msa[0] and `profile` are built from the native
+    # entity sequence (mol/data/msa/msa_featurizer.py:490) and the runtime
+    # blanker edits atom_array only, so at a blanked position the profile's
+    # argmax is the residue the head is being asked to predict. The head
+    # learns to copy it and sequence_loss collapses -- the curve looks
+    # BETTER, which is why this is a hard error rather than a warning.
+    if on("data.design.enable") and on("data.msa.enable_prot_msa"):
+        raise LaunchConfigError(
+            "data.design.enable and data.msa.enable_prot_msa are both on. The "
+            "MSA profile carries the native residue at every blanked position, "
+            "so the sequence head can read the answer off it. Masking the MSA "
+            "at design positions is not implemented yet; set "
+            "data.msa.enable_prot_msa=false."
+        )
+
+    keywords = flags.get("ema_mutable_param_keywords") or []
+    decay = float(flags.get("ema_decay", -1.0))
+    if decay > 0 and [k for k in keywords if str(k).strip()]:
+        missing = [
+            name for name, enabled in (("lora_", lora),
+                                       ("design_sequence_head", head))
+            if enabled and not any(str(k) in name or name in str(k)
+                                   for k in keywords)
+        ]
+        if missing:
+            raise LaunchConfigError(
+                f"ema_decay={decay} but {missing} are not covered by "
+                f"ema_mutable_param_keywords={keywords}. Their EMA copies "
+                f"would stay at init while the live weights trained, and "
+                f"evaluation reads the EMA copy -- invisible in the curve."
+            )
+
+
+def resolve_resume(flags: dict[str, Any]) -> Optional[Path]:
+    """
+    The latest checkpoint of this run, if it has one.
+
+    The run directory is `{base_dir}/{run_name}` and `run_name` is stable
+    across attempts, so restarting a run finds its own checkpoints. Resuming
+    without this silently begins again at step 0 with a fresh LR schedule,
+    which looks exactly like training.
+    """
+    from dfutils.resource import latest_checkpoint
+
+    base_dir, run_name = flags.get("base_dir"), flags.get("run_name")
+    if not base_dir or not run_name:
+        return None
+    return latest_checkpoint(Path(base_dir) / str(run_name) / "checkpoints")
+
+
+def build_config(spec: RunSpec, argv: list[str]) -> dict[str, Any]:
+    """The payload `train_fn` receives, identical in every launch mode."""
+    resume = resolve_resume(spec.flags)
+    if resume:
+        logger.info("resuming run %s from %s", spec.flags.get("run_name"), resume)
+    else:
+        logger.info("run %s has no checkpoint; starting from step 0",
+                    spec.flags.get("run_name"))
+    return {
+        "argv": argv,
+        "env": dict(spec.env),
+        "resume_from": str(resume) if resume else None,
+    }
+
+
+def run(spec: RunSpec, argv: list[str], storage_path: Optional[str] = None,
+        max_failures: int = 0) -> Any:
+    """
+    Hand `train_fn` to Ray Train. ``num_workers == 0`` is its local mode.
+    """
+    from ray.train import FailureConfig, RunConfig, ScalingConfig
+    from ray.train.torch import TorchTrainer
+
+    config = build_config(spec, argv)
+    scaling = ScalingConfig(
+        num_workers=spec.num_workers,
+        use_gpu=bool(spec.gpus_per_worker),
+        resources_per_worker=({"GPU": spec.gpus_per_worker}
+                              if spec.gpus_per_worker else None),
+    )
+    run_config = RunConfig(
+        name=spec.name,
+        storage_path=storage_path,
+        failure_config=FailureConfig(max_failures=max_failures),
+    )
+    trainer = TorchTrainer(
+        train_fn,
+        train_loop_config=config,
+        scaling_config=scaling,
+        run_config=run_config,
+    )
+    return trainer.fit()
+
+
+def build_spec(args: argparse.Namespace) -> tuple[RunSpec, list[str]]:
+    """Read the YAML, apply overrides, validate, and render argv once."""
+    overrides: list[dict[str, Any]] = [
+        {"flags": RunSpec.parse_overrides(args.set)}
+    ]
+    if args.num_workers is not None:
+        overrides.append({"num_workers": args.num_workers})
+    if args.gpus_per_worker is not None:
+        overrides.append({"gpus_per_worker": args.gpus_per_worker})
+    if args.run_name:
+        overrides.append({"flags": {"run_name": args.run_name}})
+
+    spec = RunSpec.from_yaml(args.spec, *overrides, list_keys=LIST_FLAGS)
+    check_flag_names(spec.flags)
+    check_design_consistency(spec.flags)
+    argv = validate(spec, required=REQUIRED_FLAGS, path_flags=PATH_FLAGS)
+    return spec, argv
+
+
+def add_common_args(parser: argparse.ArgumentParser) -> None:
+    """Shared by train_sft.py and submit_sft.py, so the two cannot diverge."""
+    parser.add_argument("--spec", type=Path, default=DEFAULT_SPEC,
+                        help="YAML base spec")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="override a flag; repeatable")
+    parser.add_argument("--num-workers", type=int, default=None,
+                        help="0 = in-process, no Ray; N = N Ray Train workers")
+    parser.add_argument("--gpus-per-worker", type=int, default=None,
+                        help="0 runs on CPU -- for smoke tests, not training")
+    parser.add_argument("--run-name", default=None, help="override run_name")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the resolved spec and argv, submit nothing")
+
+
+def main(argv_in: Optional[list[str]] = None) -> int:
+    """`python -m mol.launch.sft` -- works from any cwd, unlike a loose script."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_common_args(parser)
+    parser.add_argument("--storage-path", default=None,
+                        help="Ray Train run storage; shared path on multi-node")
+    parser.add_argument("--max-failures", type=int, default=0,
+                        help="worker-group restarts on failure or preemption")
+    args = parser.parse_args(argv_in)
+    # The same format mol/runner/train.py:802 uses. basicConfig is a no-op
+    # once the root logger has handlers, so under --num-workers 0 -- where
+    # the trainer runs in this very process -- whichever call lands first
+    # wins. Matching the format means it does not matter which.
+    logging.basicConfig(
+        level=logging.INFO,
+        format=("%(asctime)s,%(msecs)-3d %(levelname)-8s "
+                "[%(filename)s:%(lineno)s %(funcName)s] %(message)s"),
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    spec, argv = build_spec(args)
+
+    if args.dry_run:
+        record = spec.as_record()
+        record["resume_from"] = build_config(spec, argv)["resume_from"]
+        # print, not logger: under --dry-run this IS the command's
+        # output. Logging it would send it to stderr behind a level
+        # prefix and stop `--dry-run | jq` working.
+        print(json.dumps(record, indent=2, sort_keys=True, default=str))
+        print("\nargv:\n  " + " ".join(argv))
+        return 0
+
+    run(spec, argv, storage_path=args.storage_path,
+        max_failures=args.max_failures)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

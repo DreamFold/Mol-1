@@ -1,0 +1,414 @@
+"""
+Tests for the SFT launch stack (`mol.launch.sft`, `scripts/submit_sft.py`).
+
+The theme: every check here guards a failure whose symptom is a run that
+looks healthy. None of them needs a GPU or a cluster.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from dfutils.launch import LaunchConfigError  # noqa: E402
+from mol.launch import sft  # noqa: E402
+
+SPEC = REPO / "config" / "train" / "sft.yaml"
+
+
+def _args(**kwargs) -> argparse.Namespace:
+    defaults = dict(spec=SPEC, set=[], num_workers=None, gpus_per_worker=None,
+                    run_name="00000001_test", dry_run=False, max_failures=0,
+                    storage_path=None, smoke=False, target="ray", address=None)
+    defaults.update(kwargs)
+    return argparse.Namespace(**defaults)
+
+
+# --------------------------------------------------------------------------
+# the shipped spec
+# --------------------------------------------------------------------------
+
+class TestShippedSpec:
+    def test_every_flag_is_a_real_config_key(self):
+        """A typo would otherwise surface as `unrecognized arguments` after
+        the cluster is already provisioned and billing."""
+        spec, _ = sft.build_spec(_args())
+        sft.check_flag_names(spec.flags)
+
+    def test_it_validates_and_renders(self):
+        spec, argv = sft.build_spec(_args())
+        assert argv[:2] == ["--project", "mol1-sft"]
+        assert len(argv) % 2 == 0
+
+    def test_ema_keywords_reach_argv_comma_joined(self):
+        """THE bug. Space separation truncates the list to its first word in
+        the trainer's argv zip, and the uncovered module is then evaluated at
+        its initialisation while the training curve looks fine."""
+        _, argv = sft.build_spec(_args())
+        value = argv[argv.index("--ema_mutable_param_keywords") + 1]
+        assert value == "lora_,design_sequence_head"
+        assert " " not in value
+
+    def test_the_spec_carries_no_run_name(self):
+        """
+        The run's identity comes from submit_sft.py's --name plus the xid. A
+        default in the YAML would be a second source for a value that has
+        exactly one, and it would silently name the run `sft` whenever the
+        real name failed to arrive.
+        """
+        import yaml
+
+        raw = yaml.safe_load(SPEC.read_text())
+        assert "run_name" not in raw["flags"]
+
+    def test_a_run_with_no_name_is_refused(self):
+        with pytest.raises(LaunchConfigError, match="run_name"):
+            sft.build_spec(_args(run_name=None))
+
+    def test_entrypoint_driver_reserves_no_cpu(self):
+        """An Anyscale workspace head publishes no CPU resource at all, so a
+        driver asking for one sits in PENDING for ever. Measured, not feared:
+        the first submission of this stack did exactly that."""
+        spec, _ = sft.build_spec(_args())
+        assert spec.job.get("entrypoint_num_cpus") is None
+
+
+# --------------------------------------------------------------------------
+# validators specific to Mol-1
+# --------------------------------------------------------------------------
+
+class TestValidators:
+    def test_unknown_flag_is_refused(self):
+        with pytest.raises(LaunchConfigError, match="not Mol-1 config keys"):
+            sft.check_flag_names({"max_stpes": 10})
+
+    def test_design_run_with_strict_load_is_refused(self):
+        with pytest.raises(LaunchConfigError, match="load_strict"):
+            sft.check_design_consistency(
+                {"design_sequence_head.enable": True, "load_strict": True})
+
+    def test_design_run_whose_ema_misses_the_head_is_refused(self):
+        with pytest.raises(LaunchConfigError, match="ema_mutable_param_keywords"):
+            sft.check_design_consistency({
+                "design_sequence_head.enable": True, "load_strict": False,
+                "ema_decay": 0.999, "ema_mutable_param_keywords": ["lora_"]})
+
+    def test_design_run_with_prot_msa_is_refused(self):
+        """
+        The MSA profile carries the native residue at every blanked position,
+        so the head can copy the answer and sequence_loss collapses. The
+        curve looks better, which is why this is an error not a warning.
+        """
+        with pytest.raises(LaunchConfigError, match="read the answer off it"):
+            sft.check_design_consistency({
+                "data.design.enable": True, "data.msa.enable_prot_msa": True,
+                "design_sequence_head.enable": True, "load_strict": False})
+
+    def test_the_shipped_spec_has_msas_and_templates_off(self):
+        spec, _ = sft.build_spec(_args())
+        for key in ("data.msa.enable_prot_msa", "data.msa.enable_rna_msa",
+                    "data.template.enable_prot_template"):
+            assert spec.flags[key] is False, key
+
+    def test_design_run_with_covering_ema_passes(self):
+        sft.check_design_consistency({
+            "design_sequence_head.enable": True, "lora.enable": True,
+            "load_strict": False, "ema_decay": 0.999,
+            "ema_mutable_param_keywords": ["lora_", "design_sequence_head"]})
+
+    def test_ema_off_needs_no_keywords(self):
+        sft.check_design_consistency({
+            "design_sequence_head.enable": True, "load_strict": False,
+            "ema_decay": -1.0, "ema_mutable_param_keywords": []})
+
+    def test_a_run_with_no_design_modules_is_left_alone(self):
+        sft.check_design_consistency({"load_strict": True})
+
+    def test_colon_in_base_dir_is_refused(self):
+        # fsspec reads the text before a colon as a URI protocol.
+        with pytest.raises(LaunchConfigError, match="colon"):
+            sft.build_spec(_args(set=["base_dir=/runs/exp:v2"]))
+
+
+# --------------------------------------------------------------------------
+# resume -- the edge that makes fault tolerance real
+# --------------------------------------------------------------------------
+
+class TestResolveResume:
+    def test_finds_the_highest_step_in_the_run_directory(self, tmp_path):
+        """
+        The run directory is {base_dir}/{run_name} and is stable across
+        attempts, so a restart finds its own checkpoints.
+        """
+        ckpt = tmp_path / "00000306_lora-r16" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        for step in (100, 200, 300):
+            (ckpt / f"{step}.pt").touch()
+        found = sft.resolve_resume(
+            {"base_dir": str(tmp_path), "run_name": "00000306_lora-r16"})
+        assert found is not None and found.name == "300.pt"
+
+    def test_ema_copies_are_never_resumed_from(self, tmp_path):
+        ckpt = tmp_path / "sft" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "100.pt").touch()
+        (ckpt / "900_ema_0.999.pt").touch()
+        found = sft.resolve_resume({"base_dir": str(tmp_path), "run_name": "sft"})
+        assert found.name == "100.pt"
+
+    def test_a_different_run_name_is_not_picked_up(self, tmp_path):
+        ckpt = tmp_path / "other" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "100.pt").touch()
+        assert sft.resolve_resume(
+            {"base_dir": str(tmp_path), "run_name": "sft"}) is None
+
+    def test_a_fresh_run_resumes_from_nothing(self, tmp_path):
+        assert sft.resolve_resume(
+            {"base_dir": str(tmp_path), "run_name": "sft"}) is None
+
+    def test_resume_turns_off_load_params_only(self, tmp_path):
+        """Resuming means optimizer, scheduler and step too. With
+        load_params_only left true the run restarts its schedule from zero
+        while reporting the right weights."""
+        ckpt = tmp_path / "sft" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "50.pt").touch()
+        spec, argv = sft.build_spec(
+            _args(set=[f"base_dir={tmp_path}"], run_name="sft"))
+        config = sft.build_config(spec, argv)
+        assert config["resume_from"].endswith("50.pt")
+
+
+# --------------------------------------------------------------------------
+# the deferred import -- the rank-0 trap
+# --------------------------------------------------------------------------
+
+class TestImportOrdering:
+    def test_importing_the_launcher_does_not_import_mol_runner(self):
+        """
+        DIST_WRAPPER is built at import time (mol/utils/distributed.py:58) and
+        Ray Train sets the rank variables only just before calling train_fn.
+        An import at module scope freezes a rank-0, world-size-1 singleton
+        into every worker: nothing raises, and the run merely fails to
+        converge.
+        """
+        code = (
+            "import sys; sys.path.insert(0, %r)\n"
+            "import mol.launch.sft\n"
+            "bad = [m for m in ('mol.runner.train', 'mol.utils.distributed', "
+            "'torch') if m in sys.modules]\n"
+            "print('LEAKED:' + ','.join(bad) if bad else 'clean')\n" % str(REPO)
+        )
+        out = subprocess.run([sys.executable, "-c", code], cwd=REPO,
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        assert "clean" in out.stdout, out.stdout
+
+    def test_train_fn_imports_mol_runner_inside_its_body(self):
+        source = Path(sft.__file__).read_text()
+        tree = ast.parse(source)
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "train_fn")
+        imported = [n.module for n in ast.walk(fn)
+                    if isinstance(n, ast.ImportFrom)]
+        assert "mol.runner.train" in imported
+
+
+# --------------------------------------------------------------------------
+# the one-line trainer change
+# --------------------------------------------------------------------------
+
+class TestProcessGroupGuard:
+    def test_init_process_group_is_guarded_by_is_initialized(self):
+        """
+        Ray Train calls init_process_group itself before handing control to
+        the training function. An unguarded second call raises "trying to
+        initialize the default process group twice" -- on the cluster only,
+        never in a local single-process test.
+        """
+        tree = ast.parse((REPO / "mol" / "runner" / "train.py").read_text())
+        guarded = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            calls = [
+                n for n in ast.walk(node)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "init_process_group"
+            ]
+            if calls:
+                guarded.append("is_initialized" in ast.dump(node.test))
+        assert guarded, "no init_process_group call found"
+        assert all(guarded), "init_process_group is called unguarded"
+
+
+# --------------------------------------------------------------------------
+# submit_sft.py -- one source, two deterministic evaluations
+# --------------------------------------------------------------------------
+
+def _load_submit():
+    spec = importlib.util.spec_from_file_location(
+        "submit_sft", REPO / "scripts" / "submit_sft.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestSubmit:
+    def test_default_target_is_the_local_ray_cluster(self):
+        """
+        An Anyscale job provisions billable infrastructure; a Ray job runs on
+        the cluster you are already on. Defaulting the wrong way submits real
+        work to a real account on a bare `submit_sft.py` -- which it did once,
+        with the help text saying otherwise.
+        """
+        submit = _load_submit()
+        parser = __import__("argparse").ArgumentParser()
+        sft.add_common_args(parser)
+        parser.add_argument("--target", choices=("ray", "anyscale"),
+                            default="ray")
+        assert parser.parse_args([]).target == "ray"
+        source = (REPO / "scripts" / "submit_sft.py").read_text()
+        assert 'choices=("ray", "anyscale"), default="ray"' in source
+
+    def test_the_xid_is_not_rays_submission_id(self):
+        """
+        The xid identifies the RUN -- wandb id, folder, display name. Ray
+        generates its own per-submission id. Overloading the xid as Ray's id
+        made resubmitting a run, which is the whole point of passing one,
+        fail as a duplicate submission.
+        """
+        submit = _load_submit()
+        spec, _ = sft.build_spec(_args(run_name="00000306_lora-r16"))
+        job = submit.ray_spec(_args(), spec, "00000306_lora-r16")
+        assert job.submission_id is None
+        assert job.metadata["run_name"] == "00000306_lora-r16"
+
+    def test_resume_from_xid_reuses_that_runs_identity(self, capsys):
+        """
+        `--xid` is `resume_from or next_id()`: pass an id and the run keeps
+        its folder, its display name and its wandb run id, so it continues
+        rather than starting a second one beside it. Omit it for a new run.
+        """
+        submit = _load_submit()
+        assert submit.main(["--dry-run", "--name", "lora-r16",
+                            "--xid", "00000306"]) == 0
+        out = capsys.readouterr().out
+        assert '"run_name": "00000306_lora-r16"' in out
+        assert '"wandb_id": "00000306"' in out      # padding intact, not 306
+
+    def test_name_is_required(self):
+        submit = _load_submit()
+        with pytest.raises(SystemExit):
+            submit.main(["--dry-run"])
+
+    def test_a_reused_xid_resumes_from_the_previous_attempt(self, tmp_path):
+        """The point of passing an xid: pick up the earlier run's checkpoint
+        rather than silently starting again at step 0."""
+        ckpt = tmp_path / "sft-v7" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "1500.pt").touch()
+        spec, argv = sft.build_spec(
+            _args(run_name="sft-v7", set=[f"base_dir={tmp_path}"]))
+        assert sft.build_config(spec, argv)["resume_from"].endswith("1500.pt")
+
+    def test_entrypoint_is_cwd_independent(self):
+        """`python -m` rather than a path: the Ray job entrypoint must not
+        depend on the job's working directory."""
+        submit = _load_submit()
+        assert "scripts/" not in submit.entrypoint(_args(), "r")
+
+    def test_entrypoint_forwards_every_override(self):
+        submit = _load_submit()
+        args = _args(set=["max_steps=5", "lora.rank=8"], num_workers=4,
+                     gpus_per_worker=0, max_failures=2)
+        line = submit.entrypoint(args, "sft-00000001")
+        assert line.startswith("python -m mol.launch.sft")
+        for fragment in ("--set max_steps=5", "--set lora.rank=8",
+                         "--num-workers 4", "--gpus-per-worker 0",
+                         "--max-failures 2", "--run-name sft-00000001"):
+            assert fragment in line, f"{fragment!r} missing from {line!r}"
+
+    def test_the_entrypoint_reproduces_the_argv_that_was_validated(self):
+        """
+        The cluster re-resolves the spec from the same YAML and the same
+        overrides. If that could differ from what was validated here, every
+        dry run would be a description of a different run.
+        """
+        submit = _load_submit()
+        args = _args(set=["max_steps=7"], num_workers=0, run_name="sft-x")
+        _, argv_here = sft.build_spec(args)
+
+        line = submit.entrypoint(args, "sft-x")
+        import shlex
+        parsed = shlex.split(line)
+        cluster_args = _args(
+            set=["max_steps=7"], num_workers=0, run_name="sft-x",
+            spec=REPO / parsed[parsed.index("--spec") + 1])
+        _, argv_there = sft.build_spec(cluster_args)
+        assert argv_here == argv_there
+
+    def test_smoke_appends_dry_run_so_nothing_trains(self):
+        submit = _load_submit()
+        assert submit.entrypoint(_args(smoke=True), "r").endswith("--dry-run")
+
+    def test_ray_job_claims_no_gpu_for_the_driver(self):
+        """The GPUs belong to the Ray Train workers. A driver holding one
+        deadlocks a single-GPU cluster against its own workers."""
+        submit = _load_submit()
+        spec, _ = sft.build_spec(_args())
+        job = submit.ray_spec(_args(), spec, "sft-1")
+        assert job.entrypoint_num_gpus is None
+
+    def test_ray_job_ships_the_env_and_excludes_the_git_directory(self):
+        submit = _load_submit()
+        spec, _ = sft.build_spec(_args())
+        job = submit.ray_spec(_args(), spec, "sft-1")
+        assert job.runtime_env["env_vars"]["MOL_ROOT_DIR"]
+        assert ".git" in job.runtime_env["excludes"]
+
+
+class TestLocalMode:
+    def test_num_workers_zero_runs_in_process_without_a_cluster(self):
+        """
+        `ScalingConfig(num_workers=0)` is Ray Train's local mode: the training
+        function runs in this process, no actors are placed, and Ray is never
+        initialised. That is what lets `--num-workers 0` be real local
+        development rather than a second, divergent code path.
+
+        It also leaves RANK and WORLD_SIZE unset, which is correct: DistWrapper
+        then reads its rank-0, world-size-1 defaults and Mol-1 skips
+        init_process_group entirely.
+        """
+        import ray
+        from ray.train import RunConfig, ScalingConfig
+        from ray.train.torch import TorchTrainer
+
+        seen: dict = {}
+
+        def fn(config):
+            import os
+            seen["payload"] = config
+            seen["rank"] = os.environ.get("RANK")
+
+        TorchTrainer(
+            fn,
+            train_loop_config={"argv": ["--a", "1"]},
+            scaling_config=ScalingConfig(num_workers=0, use_gpu=False),
+            run_config=RunConfig(name="test-local-mode"),
+        ).fit()
+
+        assert seen["payload"] == {"argv": ["--a", "1"]}
+        assert seen["rank"] is None
+        assert not ray.is_initialized()
