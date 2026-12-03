@@ -30,6 +30,7 @@ from typing import Any, Dict, Mapping, Tuple
 import torch
 import torch.distributed as dist
 
+from mol import design
 from mol.config.base import configs as configs_base
 from mol.config.data import data_configs
 from mol.config.model_type import model_configs
@@ -37,6 +38,7 @@ from mol.config.parser import parse_configs, parse_sys_args, save_config
 from mol.data.pipeline.dataloader import get_dataloaders
 from mol.metrics.lddt_metrics import LDDTMetrics
 from mol.model.loss import MolLoss
+from mol.model import lora
 from mol.model.mol import Mol
 from mol.utils.distributed import DIST_WRAPPER, assert_replicas_agree
 from mol.utils.lr_scheduler import FinetuneLRScheduler, get_lr_scheduler
@@ -64,6 +66,10 @@ class MolTrainer(object):
 
     def __init__(self, configs: Any) -> None:
         self.configs = configs
+        # For SFT: Preflight the design switches before anything is built.
+        # The returned flags say what is actually on, which the checkpoint
+        # load below reads to decide whether a non-strict load is expected.
+        self.design_switches = design.check_config(configs)
         self.init_env()
         self.init_basics()
         self.init_log()
@@ -194,6 +200,42 @@ class MolTrainer(object):
         Sets up DistributedDataParallel (DDP) if multiple GPUs are used.
         """
         self.raw_model = Mol(self.configs).to(self.device)
+
+        # For SFT: LoRA. Ordering here is load-bearing and both halves are
+        # silent when wrong -- inject BEFORE DDP wraps the model, and before
+        # get_optimizer, which filters on `requires_grad`
+        # (`mol/utils/training.py:44`). Injecting after either one leaves the
+        # adapters untrained with nothing raising.
+        self.lora_report = None
+        if self.design_switches.get("lora"):
+            lora_cfg = self.configs.lora
+            targets = lora.resolve_targets(lora_cfg.targets)
+            self.lora_report = lora.inject(
+                self.raw_model,
+                lora.LoRAConfig(r=lora_cfg.rank, alpha=lora_cfg.alpha,
+                                dropout=lora_cfg.dropout, targets=targets),
+            )
+            # Keeps `design_sequence_head` trainable -- see
+            # lora.DEFAULT_ALSO_TRAINABLE. A frozen head sits at its zero init
+            # and `sequence_loss` reads ln(20) = 2.9957 forever.
+            lora.mark_only_lora_trainable(self.raw_model)
+            self.print(str(self.lora_report))
+            self.print(lora.trainable_parameter_summary(self.raw_model))
+
+            # Every trainable parameter is now an adapter or a head trained
+            # from scratch, so one learning rate covers them and no param
+            # group is needed. The override is not a convenience: measured at
+            # 1e-3 (xid 284) the adapter delta exceeded the weight it
+            # modifies on 14 of 445 matrices, peaking 18x -- that is
+            # replacement, not adaptation -- and this config ships `lr`
+            # at 1.8e-3.
+            if self.configs.adam.lr != lora_cfg.lr:
+                self.print(
+                    f"LoRA: overriding lr {self.configs.adam.lr} -> "
+                    f"{lora_cfg.lr} (lora.lr) for the adapters and heads")
+                self.configs.adam.lr = lora_cfg.lr
+                self.configs.lr = lora_cfg.lr
+
         self.use_ddp = False
         if DIST_WRAPPER.world_size > 1:
             self.print("Using DistributedDataParallel (DDP)")
@@ -329,10 +371,30 @@ class MolTrainer(object):
                     k[len("module.") :]: v for k, v in checkpoint["model"].items()
                 }
 
-            self.model.load_state_dict(
+            load_result = self.model.load_state_dict(
                 state_dict=checkpoint["model"],
                 strict=self.configs.load_strict,
             )
+            # For SFT: enabling a design module forces `load_strict: false`,
+            # because the released checkpoint has no weights for it. That
+            # flag is blunt -- it would equally swallow a real architecture
+            # mismatch, which surfaces as a model training badly for a day
+            # rather than as an exception. Narrow it back down to exactly the
+            # keys the new modules were expected to add.
+            expected_new = [
+                name for name, on in (
+                    ("design_sequence_head", self.design_switches.get("sequence_head")),
+                    ("lora_", self.design_switches.get("lora")),
+                ) if on
+            ]
+            if expected_new:
+                from mol.design.sequence_head import check_missing_keys
+
+                check_missing_keys(
+                    load_result.missing_keys,
+                    load_result.unexpected_keys,
+                    prefix=expected_new,
+                )
             if not load_params_only:
                 if not skip_load_optimizer:
                     self.print("Loading optimizer state")

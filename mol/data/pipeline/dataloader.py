@@ -261,6 +261,10 @@ class IterDataLoader(DataLoader):
 
     def __iter__(self):
         self.sampler.set_epoch(self.counter)
+        # For SFT: The design task is derived from the epoch, and this runs
+        # before the workers are created so every copy agrees.
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(self.counter)
         self.counter += 1
         _iterator = super(IterDataLoader, self).__iter__()
         return _iterator
@@ -301,6 +305,10 @@ class DistributedDataLoader(DataLoader):
 
     def __iter__(self):
         self.sampler.set_epoch(self.counter)
+        # The dataset needs it too: the design task is derived from the epoch,
+        # and this runs before the workers are created so every copy agrees.
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(self.counter)
         self.counter += 1
         _iterator = super(DistributedDataLoader, self).__iter__()
         return _iterator

@@ -115,6 +115,34 @@ def get_interface_token(
     return interface_token_indices
 
 
+def pick_token_nearest_centroid(
+    centre_mask: np.ndarray,
+    coords: np.ndarray,
+    resolved: np.ndarray,
+) -> Optional[int]:
+    """Index of the token closest to the centroid of the selected tokens.
+
+    The crop then grows outward from there, so these are the tokens it is
+    centred ON -- which is not the same question as which tokens it KEEPS.
+    An antibody crop keeps the whole Fv but centres on the CDRs, because the
+    Fv's own centre of mass sits between the two domains rather than at the
+    paratope.
+
+    Only RESOLVED tokens count: an unresolved one carries coordinates of
+    exactly the origin and would drag the centroid off the paratope.
+
+    Returns None when nothing is selected, so the caller falls back to the
+    stock random pick.
+    """
+    selected = np.asarray(centre_mask, dtype=bool) & np.asarray(resolved, dtype=bool)
+    if not selected.any():
+        return None
+    centroid = np.asarray(coords)[selected].mean(axis=0)
+    distance = cdist(np.asarray(coords), centroid[None]).reshape(-1)
+    distance[~selected] = np.inf       # the centre must be one of the CDRs
+    return int(np.argmin(distance))
+
+
 def get_spatial_crop_index(
     tokens: torch.Tensor,
     chain_id: torch.Tensor,
@@ -126,6 +154,10 @@ def get_spatial_crop_index(
     crop_complete_ligand_unstdRes: bool = False,
     interface_crop: bool = False,
     interface_minimal_distance: int = 15,
+    task_token_mask: Optional[torch.Tensor] = None,
+    token_indices_in_ref: Optional[np.ndarray] = None,
+    centre_token_mask: Optional[np.ndarray] = None,
+    centre_coords: Optional[np.ndarray] = None,
 ) -> torch.Tensor:
     """
     Crop sequences continuesly across chains.
@@ -138,12 +170,39 @@ def get_spatial_crop_index(
         crop_size: total crop size of the whole assembly
         interface_crop: whether use interface tokens as referenced token
         interface_minimal_distance: the minimal distance to any other chains
+        task_token_mask: [all_token_length,] bool, the tokens the training
+            task is ABOUT -- the blanked CDR loops. Tokens it selects are
+            guaranteed a place in the crop, and the reference token is drawn
+            from inside it. Named for the task rather than for blanking
+            because loop_fold will mark a window without erasing it and needs
+            the same guarantee. None reproduces the stock behaviour exactly.
+        token_indices_in_ref: [ref_token_length,] the global token index of
+            each row of `token_distance`, needed to read `task_token_mask` in
+            the reference index space.
     Returns:
         selected_token_indices: torch.Tensor, shape=(min(crop_size, tokens.shape[0]), )
     """
 
+    # A named paratope overrides everything below. `token_indices_in_ref`
+    # has already been narrowed to those tokens by the caller, so the query
+    # is simply whichever of them is nearest their centroid -- deterministic,
+    # and it decides how much antigen the crop admits.
+    #
+    # It must short-circuit the interface path rather than run after it:
+    # `get_interface_token` indexes by the ROW's reference chains, which no
+    # longer match the narrowed subset, and raises a shape error.
+    centred = None
+    if centre_token_mask is not None and centre_coords is not None \
+            and token_indices_in_ref is not None:
+        in_ref = np.asarray(centre_token_mask)[np.asarray(token_indices_in_ref)]
+        centred = pick_token_nearest_centroid(
+            in_ref, np.asarray(centre_coords)[np.asarray(token_indices_in_ref)],
+            np.asarray(token_distance_mask.bool().any(-1)))
+
     # interface spatial cropping: select reference tokens with contact to the other
-    if interface_crop and interface_minimal_distance is not None:
+    if centred is not None:
+        reference_token_indices = torch.tensor([int(centred)])
+    elif interface_crop and interface_minimal_distance is not None:
         reference_token_indices = get_interface_token(
             chain_id=chain_id,
             reference_chain_id=reference_chain_id,
@@ -165,6 +224,18 @@ def get_spatial_crop_index(
     # random select one token from reference_token_indices
     assert len(reference_token_indices) > 0, "No resolved atoms in reference tokens!"
 
+    # No paratope named: fall back to preferring a reference inside the
+    # task window, which is what Task 4b did before the Fv crop existed.
+    if centred is None and task_token_mask is not None \
+            and token_indices_in_ref is not None:
+        task_in_ref = torch.as_tensor(
+            np.asarray(task_token_mask)[np.asarray(token_indices_in_ref)],
+            dtype=torch.bool,
+        )
+        in_task = task_in_ref[reference_token_indices]
+        if bool(in_task.any()):
+            reference_token_indices = reference_token_indices[in_task]
+
     random_idx = torch.randint(0, reference_token_indices.shape[0], (1,)).item()
     reference_token_idx = reference_token_indices[random_idx].item()
 
@@ -172,13 +243,55 @@ def get_spatial_crop_index(
         token_distance_mask[reference_token_idx].bool().any()
     ), "Select a unresolved reference token"
     distance_to_reference = token_distance[reference_token_idx]
+    distance_to_reference_mask = token_distance_mask[reference_token_idx]
+
+    if centre_token_mask is not None:
+        # Distance to the PARATOPE, not to one token at its centre. The rows
+        # of `token_distance` are already exactly the paratope tokens (the
+        # caller narrowed the reference set to them), so an elementwise min
+        # over rows is the distance to the loop surface.
+        #
+        # One token is a poor stand-in for that surface: with a window of
+        # H3 + L1 the loops sit at opposite ends of the paratope, and
+        # ranking by the centre admitted antigen residues out to 10.9 A
+        # while leaving out ones at 6.3 A -- only 12 of 20 of the residues
+        # kept were the nearest 20. The crop is meant to be the interface.
+        valid = token_distance_mask.bool()
+        distance_to_reference = torch.where(
+            valid, token_distance, torch.inf).min(dim=0).values
+        distance_to_reference_mask = valid.any(dim=0)
     # add noise to break tie
     noise_break_tie = torch.arange(0, distance_to_reference.shape[0]).float() * 1e-3
 
-    distance_to_reference_mask = token_distance_mask[reference_token_idx]
+    # NB: `distance_to_reference_mask` is set above -- once from the single
+    # reference row, and again from `valid.any(0)` when a paratope is named.
+    # Re-deriving it here would silently undo the second, and the symptom is
+    # remote: a task token unresolved relative to that one reference token
+    # stops being forced, and the crop guarantee fails by one.
     distance_to_reference = torch.where(
         distance_to_reference_mask.bool(), distance_to_reference, torch.inf
     )
+
+    # Guarantee the task window a place in the crop. Selection below is a
+    # topk over distance, so a large negative distance cannot be outranked.
+    # -1e6 and not -1 because noise_break_tie is arange(n) * 1e-3 and reaches
+    # ~5 on a large assembly. Only RESOLVED task tokens: the unresolved ones
+    # were just set to inf, and forcing those in would put unplaceable atoms
+    # in the crop.
+    if task_token_mask is not None:
+        force = torch.as_tensor(np.asarray(task_token_mask), dtype=torch.bool)
+        force = force & distance_to_reference_mask.bool()
+        if bool(force.any()):
+            # SUBTRACT the offset rather than assign it. Assigning a flat
+            # -1e6 makes every forced token equal, so when the forced set is
+            # larger than the budget `topk` falls back to index order and
+            # keeps an arbitrary slice -- measured as 5 of 21 blanked loops
+            # surviving a crop whose forced set was 439 against 256.
+            # Subtracting keeps their relative distances, so forced tokens
+            # still outrank everything else but the ones nearest the
+            # reference -- the paratope -- win among themselves.
+            distance_to_reference = torch.where(
+                force, distance_to_reference - 1e6, distance_to_reference)
 
     # find k nearest tokens
     nearest_k = min(crop_size, tokens.shape[0])
@@ -205,7 +318,27 @@ def get_spatial_crop_index(
 
     selected_token_indices = torch.flatten(selected_token_indices)
     if crop_complete_ligand_unstdRes is True:
-        selected_token_indices = drop_uncompleted_mol(selected_token_indices)
+        kept = drop_uncompleted_mol(selected_token_indices)
+        if task_token_mask is not None:
+            # `drop_uncompleted_mol` evicts a whole ref_space_uid group when
+            # only part of it was selected. A residue tokenised per atom --
+            # a modified one inside the Fv -- is such a group, so a token we
+            # had promised to keep can be thrown out here, AFTER the topk
+            # that protected it. Observed as "dropped 1 of 231 task tokens".
+            #
+            # Restore exactly those, and only up to the budget: an
+            # incomplete molecule is a lesser problem than a design target
+            # the loss is still asked to grade.
+            forced = torch.as_tensor(np.asarray(task_token_mask), dtype=torch.bool)
+            lost = forced.clone()
+            lost[kept.long()] = False
+            lost = lost & torch.isin(
+                torch.arange(len(forced)), selected_token_indices.long())
+            if bool(lost.any()):
+                room = crop_size - int(kept.numel())
+                recover = torch.nonzero(lost, as_tuple=True)[0][:max(room, 0)]
+                kept = torch.cat([kept, recover]).sort().values
+        selected_token_indices = kept
     assert (
         selected_token_indices.shape[0] <= crop_size
     ), f"Spatial cropping crop {selected_token_indices.shape[0]}, more than {crop_size} tokens!!"
@@ -221,6 +354,7 @@ def get_continues_crop_index(
     crop_complete_ligand_unstdRes: Optional[bool] = False,
     drop_last: Optional[bool] = False,
     remove_metal: Optional[bool] = False,
+    task_token_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Crop sequences continuesly across chains. Reference: AF-multimer Algorithm 1.
@@ -235,6 +369,11 @@ def get_continues_crop_index(
         drop_last: whether to ensure all ligands or unstandard residues to be cropped completely,
                     if not, we will ignore the completion of the last one to meet the crop_size quota.
         remove_metal: whether remove all metal/ions
+        task_token_mask: [all_token_length,] bool, the tokens the training
+            task is about. Two narrowings of Algorithm 1, not a new
+            algorithm: chains holding task tokens are visited FIRST, and
+            within such a chain the span start is drawn only from the range
+            that covers the window. None reproduces the stock behaviour.
     Returns:
         selected_token_indices: torch.Tensor, shape=(crop_size, )
     """
@@ -343,6 +482,35 @@ def get_continues_crop_index(
     # shuffle the list of chains
     chain_shuffle_index = torch.randperm(len(unique_chain_id))
 
+    # Visit the chains holding the task window first. crop_size_max shrinks
+    # as N_added grows, so a chain visited last is allotted whatever is left
+    # -- which is how a designed loop ends up with no room. Order within each
+    # group stays the shuffled one, so this biases nothing else.
+    task_mask_t = None
+    spans: dict[int, tuple[int, int]] = {}
+    if task_token_mask is not None:
+        task_mask_t = torch.as_tensor(np.asarray(task_token_mask), dtype=torch.bool)
+        if bool(task_mask_t.any()):
+            for position, cid in enumerate(unique_chain_id):
+                in_chain = task_mask_t & (chain_id == cid)
+                if bool(in_chain.any()):
+                    local = (torch.nonzero(in_chain, as_tuple=True)[0]
+                             - chain_offset_list[position])
+                    spans[position] = (int(local.min()), int(local.max()))
+            task_chains = set(chain_id[task_mask_t].tolist())
+            chain_shuffle_index = torch.cat([
+                chain_shuffle_index[torch.tensor(
+                    [unique_chain_id[i].item() in task_chains
+                     for i in chain_shuffle_index], dtype=torch.bool)],
+                chain_shuffle_index[torch.tensor(
+                    [unique_chain_id[i].item() not in task_chains
+                     for i in chain_shuffle_index], dtype=torch.bool)],
+            ])
+
+    # Budget still owed to task chains not yet visited. A Fab carries CDRs on
+    # BOTH chains, so letting the first spend freely starves the second.
+    reserved = sum(hi - lo + 1 for lo, hi in spans.values())
+
     # crop over chains iteratively
     selected_token_indices = []
     N_added = 0  # number of tokens already selected
@@ -366,6 +534,16 @@ def get_continues_crop_index(
         # determine the crop size
         crop_size_min = min(chain_length, max(0, crop_size - (N_added + N_remaining)))
         crop_size_max = min(crop_size - N_added, chain_length)
+        window = spans.get(int(idx))
+        if spans:
+            span_len = (window[1] - window[0] + 1) if window else 0
+            reserved -= span_len            # this chain's own claim is now live
+            crop_size_max = min(crop_size_max, max(0, crop_size - N_added - reserved))
+            if span_len:
+                # ... but never below what this chain's own window needs.
+                crop_size_max = max(crop_size_max,
+                                    min(span_len, chain_length, crop_size - N_added))
+            crop_size_min = min(crop_size_min, crop_size_max)
         if crop_size_min > crop_size_max:
             print(f"error crop_size: {crop_size_min} > {crop_size_max}")
 
@@ -375,10 +553,33 @@ def get_continues_crop_index(
             size=(1,),
             device=tokens.device,
         ).item()
+        if window is not None:
+            # Take at least the window, up to whatever budget is left. The
+            # clamp is one-sided: a draw that was already large is untouched.
+            chain_crop_size = max(chain_crop_size,
+                                  min(window[1] - window[0] + 1, crop_size_max))
 
+        # Narrow the uniform draw to the starts that cover the task window.
+        low, high = 0, chain_length - chain_crop_size      # inclusive bounds
+        if window is not None:
+            lo, hi = window
+            if chain_crop_size >= hi - lo + 1:
+                # The span fits the window: start late enough to reach `lo`
+                # and early enough to still cover `hi`.
+                low = max(0, hi + 1 - chain_crop_size)
+                high = min(lo, chain_length - chain_crop_size)
+            else:
+                # The span could not be grown to the window (the budget ran
+                # out). Centre on it, so what survives is window rather than
+                # framework.
+                low, high = lo, hi + 1 - chain_crop_size
+            low = max(0, low)
+            high = max(0, min(high, chain_length - chain_crop_size))
+            if low > high:
+                low = high
         chain_crop_start = torch.randint(
-            low=0,
-            high=chain_length - chain_crop_size + 1,
+            low=int(low),
+            high=int(high) + 1,
             size=(1,),
             device=tokens.device,
         ).item()
@@ -431,6 +632,12 @@ class CropData(object):
         spatial_crop_complete_lig (bool, optional): Whether to crop the complete ligand in SpatialCropping method. Defaults to False.
         drop_last (bool, optional): whether to ensure all ligands or unstandard residues to be cropped completely. Defaults to False.
         remove_metal (bool, optional): whether remove all metal/ions. Defaults to False.
+        task_token_mask (np.ndarray, optional): [n_token] bool over
+            `token_array`, marking the tokens the training task is about --
+            for antibody design, the blanked CDR loops. When given, every
+            token it selects is GUARANTEED to survive the crop and the
+            spatial reference is drawn from inside it. Defaults to None,
+            which reproduces the stock behaviour bit for bit.
     """
 
     def __init__(
@@ -444,9 +651,33 @@ class CropData(object):
         spatial_crop_complete_lig: bool = False,
         drop_last: bool = False,
         remove_metal: bool = False,
+        task_token_mask: Optional[np.ndarray] = None,
+        centre_token_mask: Optional[np.ndarray] = None,
+        spatial_only: bool = False,
     ) -> None:
         self.crop_size = crop_size
         self.ref_chain_indices = ref_chain_indices
+        if task_token_mask is not None:
+            task_token_mask = np.asarray(task_token_mask, dtype=bool)
+            if len(task_token_mask) != len(token_array):
+                raise ValueError(
+                    f"task_token_mask has {len(task_token_mask)} entries for "
+                    f"{len(token_array)} tokens. It must be indexed like the "
+                    "token array the cropper was handed -- after the blanker "
+                    "dropped chains, not before.")
+            if not task_token_mask.any():
+                task_token_mask = None
+        self.task_token_mask = task_token_mask
+        if centre_token_mask is not None:
+            centre_token_mask = np.asarray(centre_token_mask, dtype=bool)
+            if len(centre_token_mask) != len(token_array):
+                raise ValueError(
+                    f"centre_token_mask has {len(centre_token_mask)} entries "
+                    f"for {len(token_array)} tokens")
+            if not centre_token_mask.any():
+                centre_token_mask = None
+        self.centre_token_mask = centre_token_mask
+        self.spatial_only = bool(spatial_only)
         self.token_array = token_array
         self.atom_array = atom_array
         self.method_weights = method_weights
@@ -464,12 +695,28 @@ class CropData(object):
         """
         Choose a random cropping method based on the given weights.
 
+        With ``spatial_only`` a sample never gets ContiguousCropping. That method slices by
+        SEQUENCE index: it banks the Fv, then hands whatever budget is left
+        to chains in shuffled order, so the leftovers land on whichever chain
+        the shuffle reached first rather than on the epitope. On 6B3M that
+        produced disconnected fragments of another Fab from the far side of
+        the trimer and, in 3 of 8 draws, no antigen at all -- while the real
+        antigen sat 2.9 A from the loops. A sequence-contiguous crop cannot
+        respect an interface, and an antibody-antigen sample is nothing but
+        an interface. BoltzGen's antibody path is spatial-only for the same
+        reason (`MultimerCropper` has no contiguous mode).
+
         Returns:
             str: The name of the randomly selected cropping method.
         """
-        return random.choices(self.cand_crop_methods, k=1, weights=self.method_weights)[
-            0
-        ]
+        methods, weights = self.cand_crop_methods, self.method_weights
+        if self.spatial_only:
+            spatial = [(m, w) for m, w in zip(methods, weights)
+                       if m != "ContiguousCropping"]
+            if spatial and sum(w for _, w in spatial) > 0:
+                methods = [m for m, _ in spatial]
+                weights = [w for _, w in spatial]
+        return random.choices(methods, k=1, weights=weights)[0]
 
     def get_token_dist_mat(self, token_indices_in_ref: np.ndarray) -> np.ndarray:
         """
@@ -636,6 +883,7 @@ class CropData(object):
                 crop_complete_ligand_unstdRes=self.contiguous_crop_complete_lig,
                 drop_last=self.drop_last,
                 remove_metal=self.remove_metal,
+                task_token_mask=self.task_token_mask,
             )
             reference_token_index = -1
 
@@ -643,6 +891,22 @@ class CropData(object):
             interface_crop = (
                 True if crop_method == "SpatialInterfaceCropping" else False
             )
+            # Only meaningful once the reference rows ARE the paratope; the
+            # min-over-rows ranking in `get_spatial_crop_index` reads them
+            # that way. If every CDR token is unresolved there is no paratope
+            # to narrow to, and handing the mask on anyway would silently
+            # re-rank against the row's whole reference chain instead.
+            centre_token_mask = None
+            if self.centre_token_mask is not None:
+                # The row names a chain or an interface; for a design task
+                # neither is where the crop belongs. Replace the reference
+                # set with the paratope so the crop grows outward from the
+                # loops and the antigen it admits is the part facing them.
+                resolved_1d = np.asarray(token_dist_mask_1d).astype(bool)
+                centre_ref = np.flatnonzero(self.centre_token_mask & resolved_1d)
+                if len(centre_ref):
+                    token_indices_in_ref = centre_ref
+                    centre_token_mask = self.centre_token_mask
             token_distance = self.get_token_dist_mat(
                 token_indices_in_ref=token_indices_in_ref
             )
@@ -660,7 +924,34 @@ class CropData(object):
                 crop_size=self.crop_size,
                 crop_complete_ligand_unstdRes=self.spatial_crop_complete_lig,
                 interface_crop=interface_crop,
+                task_token_mask=self.task_token_mask,
+                token_indices_in_ref=token_indices_in_ref,
+                centre_token_mask=centre_token_mask,
+                centre_coords=self.atom_array.coord[
+                    self.token_array.get_annotation("centre_atom_index")],
             )
+        # The guarantee, asserted rather than hoped for: a task token that
+        # went in must come out. Silently losing them is the failure this
+        # whole change exists to remove, and it reads as a model that will
+        # not learn rather than as a bug.
+        # Scoped to RESOLVED task tokens, which is exactly what the crop
+        # promises: an unresolved token has coordinates of the origin and is
+        # deliberately never forced in, so counting one as lost would fail a
+        # promise nobody made. Seen with crop_to_fv off, where the untrimmed
+        # constant domain brings unresolved residues into the keep set.
+        if self.task_token_mask is not None:
+            promised = self.task_token_mask & np.asarray(
+                token_dist_mask_1d).astype(bool)
+            n_task = int(promised.sum())
+            if n_task and n_task <= self.crop_size:
+                kept = np.zeros(len(promised), dtype=bool)
+                kept[np.asarray(selected_token_indices, dtype=int)] = True
+                lost = int((promised & ~kept).sum())
+                if lost:
+                    raise AssertionError(
+                        f"{crop_method} dropped {lost} of {n_task} resolved "
+                        f"task tokens that fit in a crop of {self.crop_size}")
+
         return (
             selected_token_indices,
             token_indices_in_ref[reference_token_index].item(),

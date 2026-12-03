@@ -45,6 +45,22 @@ basic_configs = {
     "load_checkpoint_path": "",
     "load_ema_checkpoint_path": "",
     "load_strict": True,
+    # For SFT: Antibody CDR design.
+    "design_sequence_head": {
+        "enable": False,
+        "dropout": 0.0,
+        "label_smoothing": 0.0,
+        "use_coordinates": False,
+        "knn": 16,
+    },
+    "lora": {
+        "enable": False,
+        "rank": 16,
+        "alpha": 32.0,
+        "dropout": 0.0,
+        "targets": "attention",  # "attention" | "attention+transitions"
+        "lr": 3e-4,
+    },
     "load_params_only": True,
     "skip_load_step": False,
     "skip_load_optimizer": False,
@@ -336,6 +352,8 @@ loss_configs = {
             "alpha_pae": 0.0,  # or 1 in finetuning stage 3
             "alpha_except_pae": 1.0,
             "alpha_diffusion": 4.0,
+            # For SFT: Mol-1 addition, not AF3 -- hence no alpha_ prefix.
+            "design_sequence": 0.0,
             "alpha_distogram": 3e-2,
             "alpha_bond": 0.0,  # or 1 in finetuning stages
             "smooth_lddt": 1.0,  # or 0 in finetuning stages

@@ -113,6 +113,15 @@ class BaseSingleDataset(Dataset):
         if self.error_dir is not None:
             os.makedirs(self.error_dir, exist_ok=True)
 
+        # For SFT: `epoch` is set by the dataloader before each pass; the task
+        # for a sample is derived from (seed, epoch, name, idx) so it is a
+        # property of the SAMPLE, not of whichever worker drew it.
+        self.design_configs = kwargs.get("design", None)
+        self.seed = kwargs.get("seed", 42)
+        self.epoch = 0
+        self._design_schedule = None
+        self._fv_spans = None
+
         self.msa_featurizer = msa_featurizer
         self.template_featurizer = template_featurizer
 
@@ -191,6 +200,26 @@ class BaseSingleDataset(Dataset):
             self.check_indices_list(
                 indices_list, f"min_n_token ({self.min_n_token}) filtering"
             )
+
+        # For SFT: Keep only rows that name the designed antibody. The row
+        # chooses the cropper's reference chains, and most rows name neither the
+        # antibody nor its antigen. Note the sampling weight is per row, so
+        # leaving the others in also spends most draws on structures' glycans
+        # rather than on their design tasks.
+        if self.design_schedule is not None:
+            from mol.design.cdr import DESIGN_ROLE_COLUMN
+
+            if DESIGN_ROLE_COLUMN not in indices_list.columns:
+                raise ValueError(
+                    f"design is enabled but {self.indices_fpath} has no "
+                    f"{DESIGN_ROLE_COLUMN!r} column. Re-run "
+                    "scripts/prepare_training_data.py with --cdr_annotations; "
+                    "without it every row is kept and most of them centre the "
+                    "crop away from the CDRs.")
+            valid_mask = indices_list[DESIGN_ROLE_COLUMN] == "antibody"
+            indices_list = indices_list[valid_mask]
+            logger.info(f"[filtered by {DESIGN_ROLE_COLUMN}] #Rows: {len(indices_list)}")
+            self.check_indices_list(indices_list, f"{DESIGN_ROLE_COLUMN} filtering")
 
         # Filter by exclusion_dict
         for col_name, exclusion_list in self.exclusion_dict.items():
@@ -319,6 +348,53 @@ class BaseSingleDataset(Dataset):
             if not os.path.exists(fpath):
                 with open(fpath, "w") as f:
                     json.dump(data, f)
+
+    def set_epoch(self, epoch: int) -> None:
+        """Called by the dataloader before each pass, so the task varies.
+
+        Set BEFORE the worker processes are created, so every worker's copy of
+        the dataset carries the same epoch.
+        """
+        self.epoch = int(epoch)
+
+    @property
+    def fv_spans(self):
+        """{sequence: (first, last)} for the Fv trim, loaded once.
+
+        The value comes from ANARCII, far too slow to run per sample, but
+        the result is one pair per sequence -- so it is a table read at
+        construction rather than a field baked into every pickle. Baking it
+        meant changing the Fv rule forced a full dataset rebuild.
+
+        Empty when no path is configured, which disables the trim.
+        """
+        if self._fv_spans is None:
+            path = (self.design_configs or {}).get("fv_spans_path") or ""
+            if not path:
+                self._fv_spans = {}
+            else:
+                import pandas as pd
+
+                from structure_processing.numbering import fv_spans
+
+                self._fv_spans = fv_spans(pd.read_parquet(path))
+                logger.info("Fv spans: %d sequences from %s",
+                            len(self._fv_spans), path)
+        return self._fv_spans
+
+    @property
+    def design_schedule(self):
+        """The task schedule, built once. None when design is off."""
+        cfg = self.design_configs
+        if cfg is None or not cfg.get("enable", False):
+            return None
+        if self._design_schedule is None:
+            from dfutils.sampling import TaskSchedule
+
+            self._design_schedule = TaskSchedule(
+                {m: float(cfg[m]) for m in ("full_fold", "loop_fold", "loop_design")}
+            )
+        return self._design_schedule
 
     def __getitem__(self, idx: int):
         """
@@ -521,6 +597,46 @@ class BaseSingleDataset(Dataset):
 
         max_entity_mol_id = bioassembly_dict["atom_array"].entity_mol_id.max()
 
+        # For SFT: Blank design positions, BEFORE cropping so the crop sees a
+        # consistent pair of arrays.
+        task_token_mask = centre_token_mask = None
+        schedule = self.design_schedule
+        if schedule is not None:
+            from mol.design.blank import blank_for_sample
+
+            # One shared call site, so an audit or a notebook re-deriving
+            # this decision cannot drift from it when a knob is added.
+            blanked = blank_for_sample(
+                bioassembly_dict, sample_indice, self.design_configs, schedule,
+                fv_spans=self.fv_spans,
+                seed=self.seed, epoch=self.epoch, name=self.name, idx=idx,
+            )
+            max_entity_mol_id = bioassembly_dict["atom_array"].entity_mol_id.max()
+            # Keep the whole Fv, centre on the CDRs. Banking only the
+            # blanked loops kept them but let the epitope be cropped away in
+            # 5% of samples; banking the Fv and centring on the paratope
+            # fixes both at once, and the trimmed constant domain pays for
+            # the antigen that comes in. Falls back to the blanked loops
+            # when the record predates the Fv ranges.
+            # `crop_mode` is a ladder, so the three states are named rather
+            # than spelled as two booleans a reader has to combine:
+            #   paratope -- bank the whole Fv, centre on the CDRs (today)
+            #   loops    -- guarantee only the blanked loops (Task 4b)
+            #   none     -- no task mask at all (pre-Task-4b)
+            mode = str(self.design_configs.get("crop_mode", "paratope"))
+            if mode not in ("paratope", "loops", "none"):
+                raise ValueError(
+                    f"design.crop_mode must be paratope|loops|none, got {mode!r}")
+            if mode == "none":
+                task_token_mask = centre_token_mask = None
+            elif mode == "loops":
+                task_token_mask, centre_token_mask = blanked.design_mask, None
+            else:
+                task_token_mask = blanked.design_mask
+                if blanked.keep_mask is not None:
+                    task_token_mask = blanked.keep_mask | blanked.design_mask
+                centre_token_mask = blanked.centre_mask
+
         # Crop
         (
             crop_method,
@@ -532,6 +648,11 @@ class BaseSingleDataset(Dataset):
         ) = self.crop(
             sample_indice=sample_indice,
             bioassembly_dict=bioassembly_dict,
+            task_token_mask=task_token_mask,
+            centre_token_mask=centre_token_mask,
+            spatial_only=(self.design_schedule is not None
+                          and bool(self.design_configs.get(
+                              "crop_spatial_only", True))),
             **self.cropping_configs,
         )
 
@@ -605,6 +726,9 @@ class BaseSingleDataset(Dataset):
         spatial_crop_complete_lig: bool = True,
         drop_last: bool = True,
         remove_metal: bool = True,
+        task_token_mask: Optional[np.ndarray] = None,
+        centre_token_mask: Optional[np.ndarray] = None,
+        spatial_only: bool = False,
     ) -> tuple[str, TokenArray, AtomArray, dict[str, Any], dict[str, Any]]:
         """
         Crops the bioassembly data based on the specified configurations.
@@ -624,6 +748,9 @@ class BaseSingleDataset(Dataset):
             spatial_crop_complete_lig=spatial_crop_complete_lig,
             drop_last=drop_last,
             remove_metal=remove_metal,
+            task_token_mask=task_token_mask,
+            centre_token_mask=centre_token_mask,
+            spatial_only=spatial_only,
         )
 
     def _get_sample_indice(self, idx: int) -> pd.Series:
@@ -919,6 +1046,12 @@ class WeightedMultiDataset(Dataset):
         self.offset = 0
         self.init_datasets()
 
+    def set_epoch(self, epoch: int) -> None:
+        """Propagate to every sub-dataset; only they know about design."""
+        for dataset in self.datasets:
+            if hasattr(dataset, "set_epoch"):
+                dataset.set_epoch(epoch)
+
     def init_datasets(self):
         """Calculate global weights of each datapoint in datasets for future sampling."""
         self.merged_datapoint_weights = []
@@ -1154,6 +1287,8 @@ def get_datasets(
             "train_ref_pos_augment", True
         )
         dataset_param["limits"] = data_config.get("limits", -1)
+        dataset_param["design"] = data_config.get("design", None)
+        dataset_param["seed"] = configs.get("seed", 42)
         train_dataset = BaseSingleDataset(**dataset_param)
         train_datasets.append(train_dataset)
         datapoint_weights.append(

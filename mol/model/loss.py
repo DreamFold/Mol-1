@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mol.design.sequence_head import LOGITS_KEY, sequence_loss
 from mol.metrics.rmsd import weighted_rigid_align
 from mol.model.modules.frames import (
     expressCoordinatesInFrame,
@@ -1459,6 +1460,13 @@ class MolLoss(nn.Module):
         self.alpha_distogram = self.configs.loss.weight.alpha_distogram
         self.alpha_bond = self.configs.loss.weight.alpha_bond
         self.weight_smooth_lddt = self.configs.loss.weight.smooth_lddt
+        # For SFT: Mol-1's own weight, so no `alpha_` prefix and NOT scaled
+        # by alpha_diffusion -- the sequence term grades the letter, the
+        # diffusion terms grade the place, and the two must be tunable apart.
+        self.weight_design_sequence = self.configs.loss.weight.design_sequence
+        self.design_label_smoothing = float(
+            self.configs.get("design_sequence_head", {}).get("label_smoothing", 0.0)
+        )
 
         self.lddt_radius = {
             "is_nucleotide_threshold": 30.0,
@@ -1478,6 +1486,8 @@ class MolLoss(nn.Module):
             * self.weight_smooth_lddt,  # Different from AF3 appendix eq(6), where smooth_lddt has no weight
             # distogram
             "distogram_loss": self.alpha_distogram,
+            # design (Mol-1 addition; deliberately not an alpha_ coefficient)
+            "design_sequence_loss": self.weight_design_sequence,
         }
 
         # Loss
@@ -1732,6 +1742,38 @@ class MolLoss(nn.Module):
                             true_coordinate=label_dict["coordinate"],
                             coordinate_mask=label_dict["coordinate_mask"],
                             rep_atom_mask=feat_dict["distogram_rep_atom_mask"],
+                        )
+                    }
+                )
+
+        # For SFT: name the blanked residues. Registered whenever the head
+        # emitted logits -- INCLUDING at weight 0 (the Stage-1c A/B control)
+        # and on batches that design nothing, which is ~40% of them under the
+        # full_fold/loop_fold schedule. `cum_loss = cum_loss + weight * loss`
+        # runs unconditionally, so the head's ~8.5k parameters keep receiving
+        # a gradient and DDP stays happy with find_unused_parameters=False.
+        # Gating registration on `weight > 0` would break exactly that.
+        if LOGITS_KEY in pred_dict:
+            if "design_mask" in feat_dict:
+                loss_fns.update(
+                    {
+                        "design_sequence_loss": lambda: sequence_loss(
+                            logits=pred_dict[LOGITS_KEY],
+                            targets=feat_dict["restype_clone"],
+                            design_mask=feat_dict["design_mask"],
+                            label_smoothing=self.design_label_smoothing,
+                        )
+                    }
+                )
+            else:
+                # A dataset with no design annotations at all -- an ordinary
+                # eval set, say. Still register a connected zero rather than
+                # dropping the term, for the DDP reason above.
+                loss_fns.update(
+                    {
+                        "design_sequence_loss": lambda: (
+                            pred_dict[LOGITS_KEY].sum() * 0.0,
+                            {},
                         )
                     }
                 )

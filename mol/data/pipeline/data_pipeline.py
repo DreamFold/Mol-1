@@ -57,6 +57,7 @@ class DataPipeline(object):
         mmcif: Union[str, Path],
         pdb_cluster_file: Union[str, Path, None] = None,
         dataset: str = "WeightedPDB",
+        max_chains: Optional[int] = 20,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """
         Get raw data from mmcif with tokenizer and a list of chains and interfaces for sampling.
@@ -65,6 +66,12 @@ class DataPipeline(object):
             mmcif (Union[str, Path]): The raw mmcif file.
             pdb_cluster_file (Union[str, Path, None], optional): Cluster info txt file. Defaults to None.
             dataset (str, optional): The dataset type, either "WeightedPDB" or "Distillation". Defaults to "WeightedPDB".
+            max_chains (Optional[int], optional): Cap on chains kept in the assembly.
+                Only "WeightedPDB" honours it; the other parsers apply no cap.
+                Above it, the 20 nearest a randomly chosen interface atom are kept --
+                which for an antibody entry can evict the very chain the CDR table
+                names, forcing a substitution that pairs a heavy chain with another
+                Fab's light chain. Raise it when preparing design data. Defaults to 20.
             interface_radius (float, optional): The radius of the interface. Defaults to 5.
         Returns:
             tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -74,12 +81,15 @@ class DataPipeline(object):
         try:
             if dataset == "WeightedPDB":
                 parser = MMCIFParser(mmcif_file=mmcif)
-                bioassembly_dict = parser.get_bioassembly()
+                bioassembly_dict = parser.get_bioassembly(max_chains=max_chains)
             elif dataset == "Distillation":
                 parser = DistillationMMCIFParser(mmcif_file=mmcif)
                 bioassembly_dict = parser.get_structure_dict()
             elif dataset == "RecentPDB":
                 parser = RecentPDB_MMCIFParser(mmcif_file=mmcif)
+                # RecentPDB_MMCIFParser.get_bioassembly() overrides the base
+                # one, takes no `max_chains` and applies no chain cap at all,
+                # so passing it is a TypeError the `except` below would hide.
                 bioassembly_dict = parser.get_bioassembly()
             else:
                 raise NotImplementedError(
@@ -259,6 +269,9 @@ class DataPipeline(object):
         spatial_crop_complete_lig: bool = False,
         drop_last: bool = False,
         remove_metal: bool = False,
+        task_token_mask: Optional[np.ndarray] = None,
+        centre_token_mask: Optional[np.ndarray] = None,
+        spatial_only: bool = False,
     ) -> tuple[str, TokenArray, AtomArray, dict[str, Any], dict[str, Any]]:
         """
         Crop data based on the crop size and reference chain indices.
@@ -321,6 +334,9 @@ class DataPipeline(object):
             spatial_crop_complete_lig=spatial_crop_complete_lig,
             drop_last=drop_last,
             remove_metal=remove_metal,
+            task_token_mask=task_token_mask,
+            centre_token_mask=centre_token_mask,
+            spatial_only=spatial_only,
         )
         # Get crop method
         crop_method = crop.random_crop_method()

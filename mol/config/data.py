@@ -76,6 +76,21 @@ data_configs = {
     "train_ref_pos_augment": True,
     "test_ref_pos_augment": True,
     "train_sets": ListValue(["weightedPDB_before210930_v20260101"]),
+    # For SFT: Antibody CDR design: blank CDR loops at load time. Off by default.
+    "design": {
+        "enable": False,
+        "full_fold": 0.2,
+        "loop_fold": 0.2,
+        "loop_design": 0.6,
+        "loop_design_rate": 0.5,
+        "mask_full_prob": 0.5,
+        "mask_ratio_min": 0.15,
+        "crop_to_fv": True,
+        "context_cutoff": 8.0,
+        "fv_spans_path": "",
+        "crop_mode": "paratope",
+        "crop_spatial_only": True,
+    },
     "train_sampler": {
         "train_sample_weights": ListValue([1.0]),
         "sampler_type": "weighted",

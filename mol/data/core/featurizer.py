@@ -348,6 +348,21 @@ class Featurizer(object):
         )
         token_features["restype"] = restype_onehot
 
+        # For SFT. The blanker writes `design_mask` and `restype_clone` onto
+        # EVERY atom; a token feature needs one value, so they are
+        # read off the same `centre_atoms` as `restype` just above. That
+        # lines them up with `restype` by construction rather than by a
+        # second indexing step that could drift.
+        present = self.cropped_atom_array.get_annotation_categories()
+        if "design_mask" in present:
+            token_features["design_mask"] = torch.from_numpy(
+                centre_atoms.design_mask.astype(bool)
+            )
+        if "restype_clone" in present:
+            token_features["restype_clone"] = torch.from_numpy(
+                centre_atoms.restype_clone.astype(np.int64)
+            )
+
         return token_features
 
     def get_chain_perm_features(self) -> dict[str, torch.Tensor]:

@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mol.design.sequence_head import LOGITS_KEY, SequenceHead
 from mol.model import sample_confidence
 from mol.model.generator import (
     InferenceNoiseScheduler,
@@ -166,6 +167,20 @@ class Mol(nn.Module):
         # Zero init the recycling layer
         nn.init.zeros_(self.linear_no_bias_z_cycle.weight)
         nn.init.zeros_(self.linear_no_bias_s.weight)
+
+        # For SFT: Antibody CDR design. Constructed ONLY when enabled, so a
+        # stock run's state dict is unchanged (4,048 keys / 576.8M params,
+        # asserted in tests/test_design_config.py). Enabling it necessarily
+        # makes the released checkpoint load non-strict -- check_config
+        # refuses the combination that would hide that.
+        design_head_configs = configs.get("design_sequence_head", {})
+        self.design_sequence_head = None
+        if design_head_configs and design_head_configs.get("enable", False):
+            self.design_sequence_head = SequenceHead(
+                c_s=self.c_s,
+                dropout=design_head_configs.get("dropout", 0.0),
+                c_geom=0,  # use_coordinates is refused by check_config
+            )
 
     def _triangle_multiplicative_backend(self) -> str:
         """Use the shared backend; training recycling requires a trainable kernel."""
@@ -800,6 +815,18 @@ class Mol(nn.Module):
 
         log_dict = {}
         pred_dict = {}
+
+        # For SFT: name the blanked residues. Reads the trunk representation
+        # `s` only -- never the coordinates -- so the identity objective can
+        # shape the trunk but has no gradient path into the diffusion module.
+        # Emitted unconditionally when the head exists, including on batches
+        # that design nothing: `sequence_loss` turns those into a
+        # graph-connected zero, which is what keeps DDP's hooks firing with
+        # find_unused_parameters=False.
+        if self.design_sequence_head is not None:
+            pred_dict[LOGITS_KEY] = autocasting_disable_decorator(True)(
+                self.design_sequence_head
+            )(s)
 
         cache = dict()
         if self.enable_diffusion_shared_vars_cache:
