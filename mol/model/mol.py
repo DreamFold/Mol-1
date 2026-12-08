@@ -29,6 +29,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mol.design.epitope_channel import EpitopeEmbedder, binding_from_features
+from mol.design.mask_channel import DesignMaskEmbedder, mask_from_features
 from mol.design.sequence_head import LOGITS_KEY, SequenceHead
 from mol.model import sample_confidence
 from mol.model.generator import (
@@ -93,6 +95,43 @@ def update_input_feature_dict(input_feature_dict: dict[str, Any]) -> dict[str, A
         input_feature_dict["v_lm"] = v_lm
         input_feature_dict["pad_info"] = pad_info
         return input_feature_dict
+
+
+def resolve_eval_labels(label_dict, label_full_dict, symmetric_permutation):
+    """Decide how to score one eval sample. Returns `(permutation, cropped)`.
+
+    `label_full_dict` is the UNCROPPED ground truth for the asym units the
+    crop touched. Substituting it hands the permutation every symmetry copy
+    to choose among, which is the point: a homodimer can be predicted either
+    way round and should not be penalised for picking the other one.
+
+    Both the substitution and the permutation assume the eval set is NOT
+    cropped -- that is why `default_test_configs` ships `crop_size: -1`, and
+    why this logic used to be a bare `assert` on the two sizes.
+
+    A design eval has to be cropped, or it measures a different task from
+    the one trained: an uncropped Fab-plus-antigen is ~900 tokens against a
+    512 crop, and p95 of `design_eval` is 5,660. So when the sizes disagree,
+    keep the CROPPED labels -- the ones the prediction actually corresponds
+    to -- and drop the permutation. Permuting a prediction against a label
+    it does not cover is not a repair, it is a different wrong answer.
+
+    THE COST, stated rather than hidden: without permutation a symmetric
+    target may be scored against the other valid chain assignment and read
+    worse than it is. For H/L/antigen that is usually no ambiguity at all,
+    but a homodimeric antigen has some. The caller records the returned
+    `cropped` flag as `eval_cropped_label` so this caveat travels with the
+    numbers instead of being remembered.
+
+    Mutates `label_dict` in place in the uncropped case, which is what the
+    original code did and what the caller downstream expects.
+    """
+    if label_dict is None:
+        return symmetric_permutation, False
+    if label_dict["coordinate"].size() == label_full_dict["coordinate"].size():
+        label_dict.update(label_full_dict)
+        return symmetric_permutation, False
+    return None, True
 
 
 class Mol(nn.Module):
@@ -180,6 +219,29 @@ class Mol(nn.Module):
                 c_s=self.c_s,
                 dropout=design_head_configs.get("dropout", 0.0),
                 c_geom=0,  # use_coordinates is refused by check_config
+            )
+
+        # For SFT: the design-mask channel. Same contract as the head above --
+        # constructed only when enabled, so a stock run's state dict is
+        # untouched. Zero-initialised, so even an ENABLED but untrained
+        # channel is a bit-exact no-op.
+        mask_configs = configs.get("design_mask_channel", {})
+        self.design_mask_channel = None
+        if mask_configs and mask_configs.get("enable", False):
+            self.design_mask_channel = DesignMaskEmbedder(
+                c_s_inputs=self.c_s_inputs,
+                n_classes=int(mask_configs.get("n_classes", 2)),
+            )
+
+        # For SFT: the epitope channel -- WHERE to bind, as opposed to WHICH
+        # residues to invent. Same contract again: built only when enabled,
+        # zero-init, additive. See mol/design/epitope_channel.py.
+        epitope_configs = configs.get("design_epitope_channel", {})
+        self.design_epitope_channel = None
+        if epitope_configs and epitope_configs.get("enable", False):
+            self.design_epitope_channel = EpitopeEmbedder(
+                c_s_inputs=self.c_s_inputs,
+                n_classes=int(epitope_configs.get("n_classes", 3)),
             )
 
     def _triangle_multiplicative_backend(self) -> str:
@@ -270,6 +332,26 @@ class Mol(nn.Module):
         s_inputs = self.input_embedder(
             input_feature_dict, inplace_safe=False, chunk_size=chunk_size
         )  # [..., N_token, 449]
+
+        # For SFT: added to s_inputs rather than s_init on purpose.
+        # DiffusionConditioning concatenates s_trunk AND s_inputs
+        # (modules/diffusion.py:75-77), so a term added here reaches the
+        # diffusion module raw as well as through the trunk, while
+        # s_init = LinearNoBias(s_inputs) keeps the trunk route.
+        if self.design_mask_channel is not None:
+            s_inputs = self.design_mask_channel(
+                s_inputs,
+                mask_from_features(
+                    input_feature_dict, s_inputs.shape[-2], s_inputs.device
+                ),
+            )
+        if self.design_epitope_channel is not None:
+            s_inputs = self.design_epitope_channel(
+                s_inputs,
+                binding_from_features(
+                    input_feature_dict, s_inputs.shape[-2], s_inputs.device
+                ),
+            )
 
         s_init = self.linear_no_bias_sinit(s_inputs)  # [..., N_token, c_s]
         z_init = (
@@ -515,6 +597,13 @@ class Mol(nn.Module):
                 "pde": _cat(pred_dicts, "pde"),
                 "resolved": _cat(pred_dicts, "resolved"),
             }
+            # This dict is an explicit allow-list, so anything not named
+            # here is dropped. The sequence logits are identical across
+            # seeds -- the head reads the trunk, which the per-seed
+            # diffusion sampling does not touch -- so take the first rather
+            # than concatenating N copies of the same tensor.
+            if LOGITS_KEY in pred_dicts[0]:
+                all_pred_dict[LOGITS_KEY] = pred_dicts[0][LOGITS_KEY]
 
             all_log_dict = simple_merge_dict_list(log_dicts)
             all_time_dict = simple_merge_dict_list(time_trackers)
@@ -599,6 +688,26 @@ class Mol(nn.Module):
             chunk_size=chunk_size,
             mc_dropout=mc_dropout,
         )
+
+        # For SFT: the same head call `main_train_loop` makes, on the same
+        # input (`s`, never the coordinates).
+        #
+        # Without it `design_sequence_loss` and CDR recovery exist ONLY on
+        # the training path: `forward(mode="eval")` routes here, `MolLoss`
+        # registers the sequence term on `LOGITS_KEY in pred_dict`, and the
+        # key was never set -- so an eval set prepared specifically to give
+        # held-out design numbers would silently report folding metrics and
+        # nothing else. `design_eval` was built for exactly that number.
+        #
+        # Under `torch.no_grad` at eval, so this costs one Linear over the
+        # trunk representation and changes no gradient. It is emitted
+        # unconditionally when the head exists, including for samples that
+        # design nothing, because `sequence_loss` folds an empty mask into
+        # a clean 0.0 rather than a NaN.
+        if self.design_sequence_head is not None:
+            pred_dict[LOGITS_KEY] = autocasting_disable_decorator(True)(
+                self.design_sequence_head
+            )(s)
 
         keys_to_delete = []
         for key in input_feature_dict.keys():
@@ -1054,12 +1163,10 @@ class Mol(nn.Module):
             )
             log_dict.update({"time": time_tracker})
         elif mode == "eval":
-            if label_dict is not None:
-                assert (
-                    label_dict["coordinate"].size()
-                    == label_full_dict["coordinate"].size()
-                )
-                label_dict.update(label_full_dict)
+            # See `resolve_eval_labels` for why a cropped eval keeps
+            # its own labels and loses the permutation.
+            permutation, cropped_label = resolve_eval_labels(
+                label_dict, label_full_dict, symmetric_permutation)
 
             pred_dict, log_dict, time_tracker = self.main_inference_loop(
                 input_feature_dict=input_feature_dict,
@@ -1069,9 +1176,12 @@ class Mol(nn.Module):
                 inplace_safe=inplace_safe,
                 chunk_size=self.configs.infer_setting.chunk_size,
                 N_model_seed=1,
-                symmetric_permutation=symmetric_permutation,
+                symmetric_permutation=permutation,
                 mc_dropout_apply_rate=mc_dropout_apply_rate,
             )
             log_dict.update({"time": time_tracker})
+            # Always set, so it averages to a FRACTION rather than appearing
+            # only on the samples that tripped it.
+            log_dict["eval_cropped_label"] = float(cropped_label)
 
         return pred_dict, label_dict, log_dict

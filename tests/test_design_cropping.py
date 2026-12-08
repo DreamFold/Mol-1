@@ -234,6 +234,164 @@ class TestEndToEnd(unittest.TestCase):
                 f"{row.pdb_id} row {index}: blanked {report.blanked_residues} "
                 f"pre-crop but {after} reached the loss")
 
+    def test_the_epitope_mark_reaches_the_feature_dict(self):
+        """Task 8, end to end on real structures.
+
+        The mark is written as a per-ATOM annotation before cropping and read
+        back off the token CENTRE atoms afterwards. Three things in between
+        could drop it silently -- the crop's fancy-index, the featuriser's
+        annotation-presence test, and the collate -- and the symptom of any
+        of them is a channel that trains on all-zeros and looks merely
+        useless rather than broken.
+        """
+        import copy as _copy
+        import logging
+
+        from mol.config import configs as base_configs, parse_configs
+        from mol.config.data import data_configs
+        from mol.data.pipeline.dataloader import IterDataLoader, WeightedSampler
+        from mol.data.pipeline.dataset import BaseSingleDataset
+        from mol.design.epitope_channel import N_BINDING_CLASSES
+        from mol.utils.torch_utils import collate_fn_first
+
+        logging.disable(logging.INFO)
+        cfg = parse_configs({**_copy.deepcopy(base_configs),
+                             **{"data": _copy.deepcopy(data_configs)}},
+                            arg_str="", fill_required_with_null=True)
+        design = dict(cfg.data.design.to_dict())
+        design["enable"] = True
+        # Force a mark on every sample, so "no mark anywhere" is a failure
+        # rather than the 70% the shipped schedule would legitimately give.
+        design.update(specify_binding=1.0, specify_not_binding=0.0,
+                      specify_binding_not_binding=0.0, specify_none=0.0)
+        seed = 42
+        dataset = BaseSingleDataset(
+            mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
+            indices_fpath=str(DEMO / "indices.csv"),
+            cropping_configs=cfg.data.weightedPDB_before210930_v20260101
+                                .cropping_configs.to_dict(),
+            name="design_demo", design=design, seed=seed, pdb_list=[],
+            random_sample_if_failed=False)
+        sampler = WeightedSampler(weights=[1.0] * len(dataset.indices_list),
+                                  num_samples=12, replacement=True, seed=seed)
+        sampler.set_epoch(0)
+        loader = IterDataLoader(dataset=dataset, batch_size=1, sampler=sampler,
+                                num_workers=0, collate_fn=collate_fn_first)
+        loader.counter = 0
+        marked_somewhere = 0
+        for batch in loader:
+            feats = batch["input_feature_dict"]
+            self.assertIn("binding_type", feats)
+            marks = feats["binding_type"].numpy()
+            self.assertEqual(marks.shape, feats["design_mask"].numpy().shape)
+            self.assertTrue((marks >= 0).all() and (marks < N_BINDING_CLASSES).all())
+            # A designed token told to bind would be told to bind itself.
+            self.assertEqual(int(marks[feats["design_mask"].numpy().astype(bool)].sum()), 0)
+            marked_somewhere += int((marks > 0).any())
+        self.assertGreater(
+            marked_somewhere, 0,
+            "specify_binding=1.0 yet no sample reached the loss with a mark")
+
+    def test_the_epitope_crop_mode_keeps_the_mark_without_costing_the_loops(self):
+        """Task 4e's cheap half, and the two guarantees must not compete.
+
+        With `paratope` the crop discards the WHOLE epitope on two thirds of
+        the design samples, so the channel is mute exactly where it matters.
+        `paratope+epitope` has to fix that AND leave the blanked-token
+        guarantee (Task 4b) at 100%, or it has simply traded one loss for
+        another.
+        """
+        import copy as _copy
+        import logging
+
+        from mol.config import configs as base_configs, parse_configs
+        from mol.config.data import data_configs
+        from mol.data.pipeline.dataloader import IterDataLoader, WeightedSampler
+        from mol.data.pipeline.dataset import BaseSingleDataset
+        from mol.utils.torch_utils import collate_fn_first
+
+        logging.disable(logging.INFO)
+        cfg = parse_configs({**_copy.deepcopy(base_configs),
+                             **{"data": _copy.deepcopy(data_configs)}},
+                            arg_str="", fill_required_with_null=True)
+
+        def measure(crop_mode, n=24, crop_size=384):
+            # The crop size is PINNED, not inherited. This test is a
+            # statement about a budget -- `paratope` loses the epitope
+            # because 384 tokens cannot hold the Fv and the epitope both --
+            # so tracking `train_crop_size` would quietly stop testing that
+            # the moment the default moved. It did, to 512, where the
+            # premise is false because both fit.
+            design = dict(cfg.data.design.to_dict())
+            design["enable"] = True
+            design["crop_mode"] = crop_mode
+            design.update(specify_binding=1.0, specify_not_binding=0.0,
+                          specify_binding_not_binding=0.0, specify_none=0.0)
+            cropping = dict(cfg.data.weightedPDB_before210930_v20260101
+                            .cropping_configs.to_dict())
+            cropping["crop_size"] = crop_size
+            dataset = BaseSingleDataset(
+                mmcif_dir=str(DEMO),
+                bioassembly_dict_dir=str(DEMO / "bioassembly"),
+                indices_fpath=str(DEMO / "indices.csv"),
+                cropping_configs=cropping,
+                name="design_demo", design=design, seed=42, pdb_list=[],
+                random_sample_if_failed=False)
+            sampler = WeightedSampler(
+                weights=[1.0] * len(dataset.indices_list), num_samples=n,
+                replacement=True, seed=42)
+            sampler.set_epoch(0)
+            loader = IterDataLoader(dataset=dataset, batch_size=1,
+                                    sampler=sampler, num_workers=0,
+                                    collate_fn=collate_fn_first)
+            loader.counter = 0
+            designing = with_epitope = design_tokens = 0
+            for batch in loader:
+                feats = batch["input_feature_dict"]
+                marks = feats["binding_type"].numpy()
+                mask = feats["design_mask"].numpy().astype(bool)
+                design_tokens += int(mask.sum())
+                if mask.any():
+                    designing += 1
+                    with_epitope += int((marks == 1).any())
+            return designing, with_epitope, design_tokens
+
+        base_designing, base_kept, base_tokens = measure("paratope")
+        new_designing, new_kept, new_tokens = measure("paratope+epitope")
+
+        self.assertEqual(base_designing, new_designing)
+        # The default really does lose it -- otherwise this test proves
+        # nothing about the switch being wired to anything.
+        self.assertLess(base_kept, base_designing)
+        self.assertEqual(new_kept, new_designing)
+        # Task 4b's guarantee is untouched: no loop was evicted to make room.
+        self.assertEqual(base_tokens, new_tokens)
+
+    def test_an_unknown_crop_mode_is_refused(self):
+        from mol.data.pipeline.dataset import BaseSingleDataset
+
+        import copy as _copy
+        from mol.config import configs as base_configs, parse_configs
+        from mol.config.data import data_configs
+
+        cfg = parse_configs({**_copy.deepcopy(base_configs),
+                             **{"data": _copy.deepcopy(data_configs)}},
+                            arg_str="", fill_required_with_null=True)
+        design = dict(cfg.data.design.to_dict())
+        design["enable"] = True
+        design["crop_mode"] = "epitope"      # plausible, and not a mode
+        dataset = BaseSingleDataset(
+            mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
+            indices_fpath=str(DEMO / "indices.csv"),
+            cropping_configs=cfg.data.weightedPDB_before210930_v20260101
+                                .cropping_configs.to_dict(),
+            name="design_demo", design=design, seed=42, pdb_list=[],
+            random_sample_if_failed=False)
+        # The dataset's own error handler re-raises as a bare `Exception`,
+        # so the type carries no information and the MESSAGE is the contract.
+        with self.assertRaisesRegex(Exception, r"crop_mode must be"):
+            dataset[0]
+
     def test_every_sampled_row_names_the_designed_antibody(self):
         import copy as _copy
         import logging

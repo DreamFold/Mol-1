@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
+from biotite.structure import get_residue_starts
 
 from mol.data.constants import STD_RESIDUES
 from mol.data.tokenizer import Token, TokenArray
@@ -63,6 +64,7 @@ from mol.design.cdr import (CONTEXT_CUTOFF, GROUP_ANNOTATION, INSTANCES_KEY,
 
 __all__ = [
     "BACKBONE_ATOMS",
+    "BINDING_ANNOTATION",
     "BLANK_RESNAME",
     "CLONE_ANNOTATION",
     "DESIGN_ANNOTATION",
@@ -78,6 +80,11 @@ __all__ = [
 #: featuriser reads it back off `centre_atoms`, exactly as it does `restype`.
 DESIGN_ANNOTATION = "design_mask"
 CLONE_ANNOTATION = "restype_clone"
+
+#: Task 8. Written the same way and for the same reason: the marks are
+#: computed before cropping, so they have to ride the crop as an annotation
+#: rather than be returned as a mask over tokens the crop is about to change.
+BINDING_ANNOTATION = "binding_type"
 
 #: The shared prefix of all twenty standard residues. See the module docstring
 #: for why this is four atoms and not five.
@@ -116,6 +123,25 @@ class BlankResult:
     centre_mask: Optional[np.ndarray] = None
     #: residues removed as constant domain, for the log.
     trimmed_residues: int = 0
+    #: [n_token] bool -- the antigen tokens marked BINDING, for the cropper.
+    #: Separate from `centre_mask` (the CDRs) because the two answer
+    #: different questions: centre says where the crop should grow FROM, this
+    #: says what it must not evict. None when nothing was marked.
+    epitope_mask: Optional[np.ndarray] = None
+    #: Which of the four `specify_*` tasks the schedule drew. Recorded
+    #: separately from `binding_marks` because an unmarked sample has three
+    #: distinct causes and only this tells them apart -- see
+    #: :class:`mol.design.epitope_channel.BindingMarks`. Empty when the
+    #: marks were switched off.
+    binding_task: str = ""
+    #: Antigen residues inside the contact cutoff, BEFORE the partial
+    #: reveal. The denominator for "how much of the epitope was shown".
+    binding_contacts: int = 0
+    #: (BINDING, NOT_BINDING) antigen RESIDUES marked, for the log. (0, 0) is
+    #: the common case by design -- the schedule leaves 70% of samples
+    #: unmarked -- so an all-zero epoch is NOT the alarm here that a zero
+    #: design fraction is.
+    binding_marks: tuple[int, int] = (0, 0)
     notes: list = field(default_factory=list)
 
     def __str__(self) -> str:
@@ -217,6 +243,10 @@ def blank_sample(
     mask_ratio_min: float = 0.15,
     crop_to_fv: bool = True,
     context_cutoff: float = CONTEXT_CUTOFF,
+    specify_binding_sites: bool = True,
+    binding_probs: Optional[Mapping[str, float]] = None,
+    binding_atom_cutoff: float = 5.0,
+    binding_noise_std: float = 1.0,
     fv_spans: Optional[Mapping[str, Any]] = None,
     sequences: Optional[Mapping[str, str]] = None,
     instance: Optional[int] = None,
@@ -281,7 +311,17 @@ def blank_sample(
         # a second, independent dice roll.
         owners = [i for i, inst in enumerate(instances)
                   if preferred & set(inst["antibody"])]
-        chosen = owners[0] if len(owners) == 1 else int(rng.integers(len(instances)))
+        # One owner needs no draw. Several, and the draw stays INSIDE the
+        # owners: falling back to the full instance list there could pick a
+        # Fab that owns neither of the row's chains, which is the case the
+        # preference exists to rule out. Exactly one draw either way, so the
+        # rng stream below is unchanged.
+        if len(owners) == 1:
+            chosen = owners[0]
+        elif owners:
+            chosen = owners[int(rng.integers(len(owners)))]
+        else:
+            chosen = int(rng.integers(len(instances)))
     mode = schedule.draw(rng)
     mine = set(instances[chosen]["antibody"]) | set(instances[chosen]["antigen"])
 
@@ -425,6 +465,94 @@ def blank_sample(
     new_array.set_annotation(DESIGN_ANNOTATION, design_atoms)
     new_array.set_annotation(CLONE_ANNOTATION, clone_atoms)
 
+    # --- mark the epitope (Task 8) -------------------------------------------
+    # LAST, because this is the only step that draws from `rng` after the
+    # window. Everything above has a fixed draw order and a new draw inserted
+    # among them would shift every seeded decision below it; appending cannot,
+    # since nothing follows and `blank_for_sample` discards the generator.
+    #
+    # Always computed, never gated on whether the model's channel is on. That
+    # makes the channel-off / channel-on A/B differ in the MODEL alone, with
+    # a byte-identical data pipeline -- and this plan has already been burned
+    # once by an A/B (xid 290/292) that moved two things at a time.
+    #
+    # Measured on the ORIGINAL array, before `keep` slices the side chains
+    # away, and seeded from the instance's WHOLE CDR set rather than from the
+    # residues this iteration happened to blank. Two separate reasons, both
+    # found by the end-to-end test rather than reasoned out in advance:
+    #
+    #   * A blanked residue is down to `N CA C O`, and a CDR backbone is
+    #     usually further from the antigen than its side chain is. Measuring
+    #     after the strip found 2-9 epitope residues on the demo structures
+    #     against the 15-25 a Fab interface really has, and NONE of them
+    #     survived to the loss. The epitope is a property of the native
+    #     complex; the mark is ground truth supplied from outside at
+    #     inference, not something read off the degraded input, so it must be
+    #     measured on the native geometry.
+    #   * Seeding from the blanked subset would make the epitope jitter with
+    #     the `masked_subset` draw -- the same complex would carry a
+    #     different "where to bind" from epoch to epoch, which is noise in
+    #     the one signal this channel exists to carry.
+    #
+    # Still gated on the sample actually designing something: "where to bind"
+    # has no meaning for a plain folding sample, and marking one would teach
+    # that a specified epitope does not imply a design task.
+    if specify_binding_sites:
+        from mol.design.epitope_channel import sample_binding_marks
+
+        resolved = (np.asarray(atom_array.is_resolved).astype(bool)
+                    if "is_resolved" in atom_array.get_annotation_categories()
+                    else np.ones(n_atoms, dtype=bool))
+        # Constant within a residue, distinct across residues -- segmented
+        # by biotite rather than keyed on `chain:label_seq_id`.
+        #
+        # The key looked safe ("an antigen is a polymer, so label_seq_id is
+        # well defined") and is not. Measured on 6cxg: 197 of chain E's 355
+        # atoms carry a BLANK label_seq_id, spanning about 24 real residues,
+        # and a blank key collapses all of them into ONE index. The contact
+        # query then counts them as a single residue -- under-counting the
+        # epitope -- and the partial reveal, drawing that one index, marks
+        # all 197 atoms at once. Both errors at the same time, and neither
+        # visible to any per-sample invariant.
+        #
+        # `get_residue_starts` segments on a change in chain, res_id,
+        # ins_code or res_name, so two distinct residues can never merge.
+        # Blanking renames CDR residues to UNK before this runs, which is
+        # safe: consecutive residues differ in res_id regardless of name.
+        starts = get_residue_starts(atom_array, add_exclusive_stop=True)
+        residue_index = np.repeat(np.arange(len(starts) - 1), np.diff(starts))
+        # Empty unless this sample designs something, which makes
+        # `sample_binding_marks` return all-UNSPECIFIED while still drawing
+        # its task -- so the annotation is written in every mode and the
+        # feature dict has the same keys whatever the schedule drew.
+        loops = (in_antibody & (np.asarray(groups) > 0) & resolved
+                 if blanked_atoms.any() else np.zeros(n_atoms, dtype=bool))
+        antigen_atoms = (np.isin(chains, list(instances[chosen]["antigen"]))
+                         & resolved)
+        drawn = sample_binding_marks(
+            rng,
+            coords=np.asarray(atom_array.coord, dtype=float),
+            residue_index=residue_index,
+            design_mask=loops,
+            target_mask=antigen_atoms,
+            probs=binding_probs,
+            atom_cutoff=binding_atom_cutoff,
+            noise_std=binding_noise_std,
+        )
+        marks_full = drawn.marks
+        marks = marks_full[keep]
+        new_array.set_annotation(BINDING_ANNOTATION, marks)
+        kept_residues = residue_index[keep]
+        result.binding_marks = tuple(
+            int(len(np.unique(kept_residues[marks == cls]))) for cls in (1, 2))
+        result.binding_task = drawn.task
+        result.binding_contacts = drawn.n_contact_residues
+        # `centres` indexes the ORIGINAL array, which is the space
+        # `marks_full` lives in -- so this is the per-surviving-token view
+        # without a second alignment step that could drift.
+        epitope = marks_full[centres] == 1
+        result.epitope_mask = epitope if epitope.any() else None
+
     # What the cropper needs, in the surviving token index space.
     #   keep   -- the whole (already Fv-trimmed) antibody. Banking it is what
     #             stops a loop being evicted by the budget, and it leaves the
@@ -488,6 +616,15 @@ def blank_for_sample(
         crop_to_fv=bool(design_configs.get("crop_to_fv", True)),
         context_cutoff=float(design_configs.get("context_cutoff",
                                                 CONTEXT_CUTOFF)),
+        specify_binding_sites=bool(design_configs.get("specify_binding_sites",
+                                                      True)),
+        binding_probs={name: float(design_configs[name])
+                       for name in ("specify_binding", "specify_not_binding",
+                                    "specify_binding_not_binding",
+                                    "specify_none")
+                       if name in design_configs} or None,
+        binding_atom_cutoff=float(design_configs.get("binding_atom_cutoff", 5.0)),
+        binding_noise_std=float(design_configs.get("binding_noise_std", 1.0)),
         fv_spans=fv_spans,
         sequences=bioassembly.get("sequences"),
         prefer_chains=(sample_indice.get("chain_1_id"),

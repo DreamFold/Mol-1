@@ -90,11 +90,25 @@ data_configs = {
         "fv_spans_path": "",
         "crop_mode": "paratope",
         "crop_spatial_only": True,
+        # Epitope marks (Task 8). The four shares are boltzgen's shipped
+        # defaults and must sum to 1; specify_none=1.0 switches the marks
+        # off while leaving the draw order intact.
+        "specify_binding_sites": True,
+        "specify_binding": 0.15,
+        "specify_not_binding": 0.075,
+        "specify_binding_not_binding": 0.075,
+        "specify_none": 0.7,
+        "binding_atom_cutoff": 5.0,
+        "binding_noise_std": 1.0,
     },
     "train_sampler": {
         "train_sample_weights": ListValue([1.0]),
         "sampler_type": "weighted",
     },
+    # Eval blanking uses a FIXED seed, independent of the run seed, so every
+    # evaluation asks the same questions and a change in the metric is a
+    # change in the model.
+    "test_design_seed": 0,
     "test_sets": ListValue(["recentPDB_1536_sample384_0925"]),
     "weightedPDB_before210930_v20260101": {
         "base_info": {
@@ -136,7 +150,6 @@ data_configs = {
         },
         **deepcopy(default_weighted_pdb_configs),
     },
-
     # For SFT: antibody CDR design. Prepared by
     # scripts/prepare_training_data.py, which writes the bioassembly pickles
     # and an indices.csv carrying the cdr_group and design_role columns the
@@ -149,6 +162,63 @@ data_configs = {
                 MOL_ROOT_DIR, "design_train/bioassembly"
             ),
             "indices_fpath": os.path.join(MOL_ROOT_DIR, "design_train/indices.csv"),
+            "pdb_list": "",
+            "random_sample_if_failed": True,
+            "max_n_token": -1,
+            "use_reference_chains_only": False,
+            "exclusion": {
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_weighted_pdb_configs),
+    },
+    # For SFT: the held-out arm of design_train. Same preparation, same
+    # flags; only the structures differ. Uniform sampling, because an eval
+    # set weighted like the training set would measure the weighting.
+    "design_eval": {
+        "base_info": {
+            "mmcif_dir": os.path.join(MOL_ROOT_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                MOL_ROOT_DIR, "design_eval/bioassembly"
+            ),
+            "indices_fpath": os.path.join(MOL_ROOT_DIR, "design_eval/indices.csv"),
+            "pdb_list": "",
+            "random_sample_if_failed": False,
+            "max_n_token": -1,
+            "use_reference_chains_only": False,
+            "exclusion": {
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_test_configs),
+        # Overrides the test defaults deliberately. `default_test_configs`
+        # has crop_size -1 (no crop) and a pure interface crop, which would
+        # measure a different task from the one that was trained: an
+        # uncropped Fab-plus-antigen is ~900 tokens against a 384 crop.
+        # Same crop size and same method weights as design_train, so the
+        # only difference between train and eval is the structures.
+        "cropping_configs": {
+            "method_weights": ListValue([0.2, 0.4, 0.4]),
+            "crop_size": GlobalConfigValue("train_crop_size"),
+        },
+        # The first N rows of the index, deterministically. An eval runs the
+        # full sampler (N_sample 5 x N_step 200 = 1,000 sequential denoiser
+        # calls per structure), so all 133 holdout structures is a long job
+        # to repeat at every `eval_interval`. -1 evaluates the whole set.
+        # Raise it once the per-structure cost is known -- `eval_first`
+        # measures that for you before any training time is spent.
+        "limits": 24,
+    },
+    # For SFT: Drug targets from datasets/pharma_targets_698_pdb_chains.csv
+    "pharma_targets": {
+        "base_info": {
+            "mmcif_dir": os.path.join(MOL_ROOT_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                MOL_ROOT_DIR, "pharma_targets/bioassembly"
+            ),
+            "indices_fpath": os.path.join(MOL_ROOT_DIR, "pharma_targets/indices.csv"),
             "pdb_list": "",
             "random_sample_if_failed": True,
             "max_n_token": -1,

@@ -362,6 +362,12 @@ class Featurizer(object):
             token_features["restype_clone"] = torch.from_numpy(
                 centre_atoms.restype_clone.astype(np.int64)
             )
+        # Task 8. Long rather than bool: three classes, not two, and the
+        # embedding indexes with it directly.
+        if "binding_type" in present:
+            token_features["binding_type"] = torch.from_numpy(
+                centre_atoms.binding_type.astype(np.int64)
+            )
 
         return token_features
 

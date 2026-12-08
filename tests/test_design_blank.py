@@ -51,6 +51,12 @@ def make_system(residues, instances, chain_x=None, entities=None):
     # chain, where label_asym_id is shared by symmetry copies.
     array.set_annotation("chain_id", np.array([r[0] for r in rows], dtype="<U6"))
     array.set_annotation("label_seq_id", np.array([r[1] for r in rows], dtype="<U4"))
+    # res_id, which biotite's `get_residue_starts` segments on. Without it
+    # every atom carries res_id -1 and two adjacent residues of the SAME name
+    # merge into one -- so a fixture that omits it passes or fails by accident
+    # of which residue names happen to sit next to each other.
+    array.res_id = np.array([int(r[1]) if str(r[1]).isdigit() else -1
+                             for r in rows], dtype=int)
     for field in ("res_name", "cano_seq_resname"):
         array.set_annotation(field, np.array([r[2] for r in rows], dtype="<U5"))
     array.set_annotation("atom_name", np.array([r[3] for r in rows], dtype="<U5"))

@@ -39,6 +39,8 @@ def check_config(configs: Any) -> dict[str, bool]:
     all-off case where they do nothing.
     """
     head = bool(_get(configs, "design_sequence_head", "enable", default=False))
+    mask_channel = bool(_get(configs, "design_mask_channel", "enable", default=False))
+    epitope = bool(_get(configs, "design_epitope_channel", "enable", default=False))
     lora = bool(_get(configs, "lora", "enable", default=False))
     alpha = float(_get(configs, "loss", "weight", "design_sequence", default=0.0))
     strict = bool(_get(configs, "load_strict", default=True))
@@ -50,8 +52,47 @@ def check_config(configs: Any) -> dict[str, bool]:
     blanking = bool(_get(configs, "data", "design", "enable", default=False))
     confidence_only = bool(_get(configs, "train_confidence_only", default=False))
 
-    if not (head or lora or alpha):
-        return {"sequence_head": False, "lora": False}
+    if not (head or lora or alpha or mask_channel or epitope):
+        return {"sequence_head": False, "lora": False, "mask_channel": False,
+                "epitope": False}
+
+    # The epitope channel reads `binding_type`, which only the blanker
+    # writes. Without blanking the key is absent everywhere, the channel
+    # reads UNSPECIFIED at every token, and it learns one constant offset.
+    if epitope and not blanking:
+        logger.warning(
+            "design_epitope_channel.enable is True but data.design.enable is "
+            "False, so no binding_type is ever written and the channel sees "
+            "UNSPECIFIED everywhere. It will learn one constant offset.")
+
+    # A channel with no marks to read. `specify_none` at 1.0 is a legitimate
+    # control arm, but combined with the channel on it is almost always a
+    # half-finished switch-off: the data side was disabled and the model side
+    # forgotten, which spends parameters and reads as a null result.
+    if epitope and blanking:
+        if not bool(_get(configs, "data", "design", "specify_binding_sites",
+                         default=True)):
+            logger.warning(
+                "design_epitope_channel.enable is True but "
+                "data.design.specify_binding_sites is False, so no mark is "
+                "ever computed and the channel is inert.")
+        elif float(_get(configs, "data", "design", "specify_none",
+                        default=0.7)) >= 1.0:
+            logger.warning(
+                "design_epitope_channel.enable is True but "
+                "data.design.specify_none is 1.0, so every sample is "
+                "unmarked and the channel is inert.")
+
+    # The channel reads `design_mask` out of the feature dict, and the
+    # featuriser only writes that key when the blanker ran. With blanking off
+    # the mask is all-zeros at every position, so the embedding contributes
+    # one constant vector everywhere -- harmless, and completely useless.
+    if mask_channel and not blanking:
+        logger.warning(
+            "design_mask_channel.enable is True but data.design.enable is "
+            "False, so no design_mask is ever written and the channel sees "
+            "all zeros. It will learn one constant offset and nothing else."
+        )
 
     # The geometry-reading variant needs an SE(3)-invariant feature extractor
     # (`mol/design/geometry.py` on rilango/mol1_gen) that is not ported. The
@@ -77,6 +118,23 @@ def check_config(configs: Any) -> dict[str, bool]:
             "is ever blanked. design_sequence_loss will read exactly 0.0 at "
             "every step and the head will not learn.", alpha
         )
+
+    # A schedule that is not a distribution. numpy's `choice` would raise
+    # "probabilities do not sum to 1" deep inside the first dataloader
+    # worker, which surfaces as an opaque worker crash minutes into a run.
+    if bool(_get(configs, "data", "design", "enable", default=False)):
+        from mol.design.epitope_channel import resolve_probs
+
+        names = ("specify_binding", "specify_not_binding",
+                 "specify_binding_not_binding", "specify_none")
+        probs = {n: float(_get(configs, "data", "design", n))
+                 for n in names
+                 if _get(configs, "data", "design", n) is not None}
+        if probs:
+            try:
+                resolve_probs(probs)
+            except ValueError as exc:
+                raise DesignConfigError(f"data.design: {exc}") from exc
 
     # A target set the injector will reject. Caught here so it fails in the
     # first second rather than after the 577M model has been built and moved
@@ -124,7 +182,7 @@ def check_config(configs: Any) -> dict[str, bool]:
     # New modules add state-dict keys the released checkpoint has no weights
     # for, so a strict load raises. Say so here, with the fix, rather than
     # letting torch raise a 4000-key diff at minute two.
-    if (head or lora) and strict:
+    if (head or lora or mask_channel or epitope) and strict:
         raise DesignConfigError(
             "design_sequence_head and/or lora are enabled, which add state-dict "
             "keys the released checkpoint does not have, but load_strict is "
@@ -143,7 +201,9 @@ def check_config(configs: Any) -> dict[str, bool]:
     keywords = [kw.strip() for kw in ema_keywords if str(kw).strip()]
     if ema_decay > 0 and keywords:
         missing = [name for name, on in (("lora_", lora),
-                                         ("design_sequence_head", head))
+                                         ("design_sequence_head", head),
+                                         ("design_mask_channel", mask_channel),
+                                         ("design_epitope_channel", epitope))
                    if on and not any(kw in name or name in kw
                                      for kw in keywords)]
         if missing:
@@ -154,6 +214,8 @@ def check_config(configs: Any) -> dict[str, bool]:
                 "evaluation reads the EMA copy. Add them."
             )
 
-    logger.info("design: sequence_head=%s lora=%s design_sequence=%s",
-                head, lora, alpha)
-    return {"sequence_head": head, "lora": lora}
+    logger.info("design: sequence_head=%s lora=%s mask_channel=%s "
+                "epitope=%s design_sequence=%s",
+                head, lora, mask_channel, epitope, alpha)
+    return {"sequence_head": head, "lora": lora, "mask_channel": mask_channel,
+            "epitope": epitope}

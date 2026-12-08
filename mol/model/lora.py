@@ -74,7 +74,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 import torch
 from torch import nn
@@ -394,7 +394,48 @@ def remove(model: nn.Module) -> int:
 #: sits at exactly log(20) = 2.9957 and never moves, and nothing raises. A
 #: training curve that is flat at a plausible-looking number is among the
 #: hardest failures to notice.
-DEFAULT_ALSO_TRAINABLE: tuple[str, ...] = ("design_sequence_head",)
+DEFAULT_ALSO_TRAINABLE: tuple[str, ...] = (
+    "design_sequence_head",
+    # Zero-initialised: if the freeze catches it, it stays an exact
+    # no-op for ever and the run looks identical to one without it.
+    "design_mask_channel",
+    "design_epitope_channel",
+)
+
+
+# Every place the training loop reads a learning rate. Setting only `lr` is
+# not enough: `adam.lr` and `af3_lr_scheduler.lr` are GlobalConfigValue("lr")
+# and are RESOLVED AT CONFIG-PARSE TIME, so mutating `lr` afterwards leaves
+# them at the old value -- and AlphaFold3LRScheduler stores its own `self.lr`
+# and rewrites every param group from it, so the scheduler wins over the
+# optimizer. Measured in xid 334: the override logged "0.0018 -> 0.0003" and
+# the run still trained at 1.8e-3 for all 300 steps.
+LR_KEYS: tuple[str, ...] = ("lr", "adam.lr", "af3_lr_scheduler.lr", "finetune.lr")
+
+
+def apply_lr(configs: Any, lr: float, keys: Sequence[str] = LR_KEYS) -> list[str]:
+    """
+    Set the adapter learning rate everywhere it is read; return what changed.
+
+    Returns the dotted keys actually updated so the caller can log them and a
+    test can assert none was missed. A key whose block is absent is skipped
+    rather than created.
+    """
+    changed = []
+    for dotted in keys:
+        node, *rest = dotted.split(".")
+        target, leaf = configs, node
+        for part in rest:
+            if target is None or leaf not in target:
+                target = None
+                break
+            target, leaf = target[leaf], part
+        if target is None or leaf not in target:
+            continue
+        if target[leaf] != lr:
+            target[leaf] = lr
+            changed.append(dotted)
+    return changed
 
 
 def mark_only_lora_trainable(

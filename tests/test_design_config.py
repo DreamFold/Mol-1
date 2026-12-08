@@ -6,6 +6,7 @@ That is what lets the released `mol-1-base` checkpoint keep loading with
 `load_strict: True` for everyone else.
 """
 
+import pathlib
 import copy
 import tempfile
 import unittest
@@ -148,7 +149,7 @@ class TestPreflight(unittest.TestCase):
     def test_all_off_is_a_no_op(self):
         from mol.design import check_config
         self.assertEqual(check_config(build()),
-                         {"sequence_head": False, "lora": False})
+                         {"sequence_head": False, "lora": False, "mask_channel": False, "epitope": False})
 
     def test_loss_weight_without_a_head_raises(self):
         # Nothing would ever emit sequence logits.
@@ -183,7 +184,7 @@ class TestPreflight(unittest.TestCase):
         out = check_config(build("--design_sequence_head.enable true "
                                  "--loss.weight.design_sequence 0.5 "
                                  "--load_strict false --ema_decay 0.999"))
-        self.assertEqual(out, {"sequence_head": True, "lora": False})
+        self.assertEqual(out, {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False})
 
     def test_a_correct_design_config_passes(self):
         from mol.design import check_config
@@ -192,7 +193,7 @@ class TestPreflight(unittest.TestCase):
             "--loss.weight.design_sequence 0.5 --load_strict false "
             "--ema_decay 0.999 "
             "--ema_mutable_param_keywords lora_,design_sequence_head"))
-        self.assertEqual(out, {"sequence_head": True, "lora": True})
+        self.assertEqual(out, {"sequence_head": True, "lora": True, "mask_channel": False, "epitope": False})
 
     def test_a_head_with_zero_weight_warns_but_does_not_raise(self):
         # The design_sequence = 0 A/B control is a legitimate configuration.
@@ -236,7 +237,7 @@ class TestPreflightTask5(unittest.TestCase):
     def test_the_full_task5_config_passes(self):
         from mol.design import check_config
         self.assertEqual(check_config(build(self.BASE)),
-                         {"sequence_head": True, "lora": False})
+                         {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False})
 
 
 class TestPreflightLoRA(unittest.TestCase):
@@ -253,7 +254,7 @@ class TestPreflightLoRA(unittest.TestCase):
         from mol.design import check_config
         for targets in ("attention", "attention+transitions"):
             out = check_config(build(self.BASE + f"--lora.targets {targets}"))
-            self.assertEqual(out, {"sequence_head": False, "lora": True})
+            self.assertEqual(out, {"sequence_head": False, "lora": True, "mask_channel": False, "epitope": False})
 
     def test_a_zero_rank_is_refused(self):
         from mol.design import DesignConfigError, check_config
@@ -267,3 +268,30 @@ class TestPreflightLoRA(unittest.TestCase):
         cfg = build()
         self.assertEqual(cfg.lora.lr, 3e-4)
         self.assertGreater(cfg.adam.lr, cfg.lora.lr)
+
+
+class TestWandbConfigIsReadable:
+    """
+    `wandb.init(config=vars(self.configs))` logged the ConfigDict's own
+    attributes -- _fields, _locked, _sort_keys -- with the real config buried
+    inside _fields as YAML strings. Reading xid 334's settings meant parsing
+    that by hand.
+    """
+
+    def test_to_dict_is_what_gets_logged(self):
+        source = (pathlib.Path(__file__).resolve().parents[1]
+                  / "mol" / "runner" / "train.py").read_text()
+        assert "config=self.configs.to_dict()" in source
+        assert "config=vars(self.configs)" not in source
+
+    def test_to_dict_exposes_the_settings_a_reader_wants(self):
+        from mol.config.base import configs as base
+        from mol.config.data import data_configs
+        from mol.config.parser import parse_configs
+
+        d = parse_configs({**base, "data": data_configs}, arg_str="",
+                          fill_required_with_null=True).to_dict()
+        assert not any(k.startswith("_") for k in d), "ConfigDict internals leaked"
+        for key in ("lora", "design_sequence_head", "loss", "lr", "data"):
+            assert key in d, key
+        assert isinstance(d["lora"]["rank"], int)       # values, not YAML text

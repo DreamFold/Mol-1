@@ -1,4 +1,5 @@
-"""A classifier that names the designed residues.
+"""
+A classifier that names the designed residues.
 
 WHAT THIS IS FOR
 ----------------

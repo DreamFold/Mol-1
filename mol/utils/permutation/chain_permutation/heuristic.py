@@ -555,18 +555,81 @@ class MultiChainPermutation(object):
     @staticmethod
     def _select_atoms_by_mol_atom_index(input_dict: dict, mol_atom_index: torch.Tensor):
         """
-        Select atoms from the input dictionary based on the specified mol_atom_index.
+        Align `input_dict`'s atoms to `mol_atom_index`, POSITION BY POSITION.
 
-        Args:
-            input_dict (dict): Input dict.
-            mol_atom_index (torch.Tensor): A tensor of atom indices.
+        The caller compares a predicted chain against each candidate
+        ground-truth chain of the same entity, and then indexes BOTH with
+        one mask::
 
-        Returns:
-            dict: A dictionary containing the selected atom features.
+            gt_center   = label_asym_dict["aligned_coordinate"][mask].mean(0)
+            pred_center = pred_asym_dict["coordinate"][mask].mean(0)
+
+        so the returned dict must be the same length as `mol_atom_index`
+        and in its order. This used to be a set-membership select::
+
+            mask = torch.isin(input_dict["mol_atom_index"], mol_atom_index)
+
+        which is neither. It happens to be both when the two chains hold
+        exactly the same atoms -- which is true when you compare a chain
+        against ITSELF, and false in general when you compare it against
+        the OTHER copy of a symmetric entity, because the two copies rarely
+        have the same residues resolved.
+
+        Measured on a saved failure from xid 375 (an 8-structure overfit
+        run), comparing predicted chain 15 against the two ground-truth
+        copies of its entity::
+
+            pred chain 15 (640 atoms) vs GT chain 15 (1169) -> selects 640
+            pred chain 15 (640 atoms) vs GT chain 17 (1084) -> selects 555
+            pred chain  0 (183 atoms) vs GT chain  2 (  36) -> selects   0
+
+        The second and third raised `RuntimeError: The size of tensor a
+        (66) must match the size of tensor b (151)` out of the assert
+        below, `chain_permutation.run` swallowed it, and the caller did
+        `label_dict.update({})` -- a silent no-op. The diffusion loss was
+        then computed against an UNPERMUTED label, which for a symmetric
+        complex can train the model away from a correct answer. It fired on
+        roughly a third of xid 375's steps and on 5 of 5 saved dumps, every
+        one of which had an entity on two chains.
+
+        Atoms that the ground-truth chain does not have are returned at an
+        arbitrary position and marked absent in `coordinate_mask`, so they
+        drop out of the centre-of-mass comparison instead of shifting it.
+        A chain with no overlap at all comes back fully masked, which the
+        caller already treats as "unresolved" and skips.
         """
-        mask = torch.isin(input_dict["mol_atom_index"], mol_atom_index)
-        out_dict = {k: v[mask] for k, v in input_dict.items()}
-        assert (out_dict["mol_atom_index"] == mol_atom_index).all()
+        source = input_dict["mol_atom_index"]
+        if source.numel() == 0:
+            # An empty candidate chain. Gathering from it is an IndexError
+            # even at position 0, so answer directly: nothing is found, and
+            # the caller's `if not mask.any()` treats it as unresolved.
+            found = torch.zeros_like(mol_atom_index, dtype=torch.bool)
+            out_dict = {k: v[:0] for k, v in input_dict.items()}
+            out_dict["mol_atom_index"] = mol_atom_index
+            out_dict["coordinate_mask"] = torch.zeros_like(
+                mol_atom_index, dtype=torch.float)
+            out_dict["_found"] = found
+            return out_dict
+        # searchsorted needs a sorted haystack; `mol_atom_index` is not
+        # guaranteed sorted within a chain, so sort explicitly and map back.
+        order = torch.argsort(source)
+        ordered = source[order]
+        position = torch.searchsorted(ordered, mol_atom_index)
+        position = position.clamp(max=len(ordered) - 1)
+        gather = order[position]
+        found = ordered[position] == mol_atom_index
+
+        out_dict = {k: v[gather] for k, v in input_dict.items()}
+        # `build_permuted_indice` calls this with only `mol_atom_index` and
+        # `indices`, so the mask is not always there to fold `found` into.
+        # It is returned separately for callers that need it.
+        if "coordinate_mask" in out_dict:
+            mask = out_dict["coordinate_mask"]
+            out_dict["coordinate_mask"] = mask * found.to(mask.dtype)
+        out_dict["_found"] = found
+        # Holds by construction wherever the atom exists; the point of the
+        # rewrite is that it no longer has to hold everywhere.
+        assert (out_dict["mol_atom_index"][found] == mol_atom_index[found]).all()
         return out_dict
 
     def compute_best_match_heuristic(self):
@@ -796,6 +859,32 @@ class MultiChainPermutation(object):
                 },
                 mol_atom_index,
             )
+            # An atom of the predicted chain with no counterpart in the
+            # MATCHED ground-truth chain has no permuted target: the two
+            # copies of a symmetric entity rarely have the same residues
+            # resolved. `indices` must stay a bijection -- it is consumed by
+            # `torch.argsort` below -- so there is nowhere to put such an
+            # atom, and the clamped position it would otherwise receive is
+            # some OTHER atom's label. Writing that would silently train
+            # against a wrong target, which is worse than not permuting at
+            # all, so refuse explicitly.
+            #
+            # `chain_permutation.run` catches this and falls back to the
+            # unpermuted label, exactly as it did before -- the difference
+            # is that the reason is now legible instead of surfacing as
+            # "The size of tensor a (66) must match the size of tensor b
+            # (151)" from an assert three frames down.
+            #
+            # Measured over the 8 saved failures from xid 373/375: 170 of
+            # 24,700 atoms (0.69%) across 41 chain mappings.
+            if not bool(gt_asym_dict["_found"].all()):
+                missing = int((~gt_asym_dict["_found"]).sum())
+                raise ValueError(
+                    f"chain permutation {pred_asym_id} -> {gt_asym_id}: "
+                    f"{missing} of {int(mask.sum())} predicted atoms have no "
+                    f"counterpart in the matched ground-truth chain, so the "
+                    f"permutation is not a bijection. Falling back to the "
+                    f"unpermuted label.")
             indices[mask] = gt_asym_dict["indices"].clone()
 
         assert len(torch.unique(indices)) == len(indices)

@@ -97,13 +97,55 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
         return str(flags.get(key, "false")).lower() in ("true", "1", "yes")
 
     head, lora = on("design_sequence_head.enable"), on("lora.enable")
-    if not (head or lora):
+    mask_channel = on("design_mask_channel.enable")
+    epitope = on("design_epitope_channel.enable")
+
+    # A loss term with nothing to produce its input. mol.design.check_config
+    # raises on this too, but only on the worker -- which has now cost two
+    # cluster round-trips for one missing --set. It costs nothing here.
+    # Checked BEFORE the early return: this is exactly the case where the
+    # head is off, so an `if not (head or lora): return` would skip it.
+    alpha = float(flags.get("loss.weight.design_sequence", 0.0) or 0.0)
+    if alpha and not head:
+        raise LaunchConfigError(
+            f"loss.weight.design_sequence={alpha} but "
+            f"design_sequence_head.enable is False, so nothing will emit "
+            f"sequence logits. Add --set loss.weight.design_sequence=0, or "
+            f"enable the head."
+        )
+
+    # The epitope schedule must be a distribution. numpy raises
+    # "probabilities do not sum to 1" inside a dataloader worker otherwise,
+    # which surfaces as an opaque worker crash minutes into a run.
+    names = ("data.design.specify_binding", "data.design.specify_not_binding",
+             "data.design.specify_binding_not_binding",
+             "data.design.specify_none")
+    given = {n: float(flags[n]) for n in names if n in flags}
+    if given:
+        if any(v < 0 for v in given.values()):
+            raise LaunchConfigError(
+                f"epitope task probabilities must be >= 0, got {given}")
+        # Partially overriding them is the trap: setting specify_binding
+        # alone leaves the other three at their defaults and the total is no
+        # longer 1, so all four have to be given together.
+        if len(given) != len(names):
+            raise LaunchConfigError(
+                f"set all four of {list(names)} or none; got "
+                f"{sorted(given)}. They are one distribution.")
+        total = sum(given.values())
+        if abs(total - 1.0) > 1e-6:
+            raise LaunchConfigError(
+                f"epitope task probabilities must sum to 1, got {total:.6f} "
+                f"from {given}")
+
+    if not (head or lora or mask_channel or epitope):
         return
 
     if str(flags.get("load_strict", "true")).lower() not in ("false", "0", "no"):
         raise LaunchConfigError(
-            "design_sequence_head and/or lora add state-dict keys the released "
-            "checkpoint does not have, but load_strict is not false."
+            "a design module (sequence head, LoRA, design-mask or epitope "
+            "channel) adds state-dict keys the released checkpoint does not "
+            "have, but load_strict is not false."
         )
 
     # The MSA answer-key leak. msa[0] and `profile` are built from the native
@@ -126,7 +168,9 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     if decay > 0 and [k for k in keywords if str(k).strip()]:
         missing = [
             name for name, enabled in (("lora_", lora),
-                                       ("design_sequence_head", head))
+                                       ("design_sequence_head", head),
+                                       ("design_mask_channel", mask_channel),
+                                       ("design_epitope_channel", epitope))
             if enabled and not any(str(k) in name or name in str(k)
                                    for k in keywords)
         ]

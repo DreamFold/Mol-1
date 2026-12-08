@@ -158,6 +158,7 @@ def get_spatial_crop_index(
     token_indices_in_ref: Optional[np.ndarray] = None,
     centre_token_mask: Optional[np.ndarray] = None,
     centre_coords: Optional[np.ndarray] = None,
+    generator: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """
     Crop sequences continuesly across chains.
@@ -236,7 +237,8 @@ def get_spatial_crop_index(
         if bool(in_task.any()):
             reference_token_indices = reference_token_indices[in_task]
 
-    random_idx = torch.randint(0, reference_token_indices.shape[0], (1,)).item()
+    random_idx = torch.randint(0, reference_token_indices.shape[0], (1,),
+                               generator=generator).item()
     reference_token_idx = reference_token_indices[random_idx].item()
 
     assert (
@@ -355,6 +357,7 @@ def get_continues_crop_index(
     drop_last: Optional[bool] = False,
     remove_metal: Optional[bool] = False,
     task_token_mask: Optional[torch.Tensor] = None,
+    generator: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """
     Crop sequences continuesly across chains. Reference: AF-multimer Algorithm 1.
@@ -438,7 +441,8 @@ def get_continues_crop_index(
             if is_left_ok and is_right_ok:
                 end_idx = (
                     left_end_point
-                    if torch.randint(low=0, high=2, size=(1,)).item() == 0
+                    if torch.randint(low=0, high=2, size=(1,),
+                                      generator=generator).item() == 0
                     else right_end_point
                 )
                 return start_idx, end_idx
@@ -466,7 +470,8 @@ def get_continues_crop_index(
             if is_left_ok and is_right_ok:
                 start_idx = (
                     left_start_point
-                    if torch.randint(low=0, high=2, size=(1,)).item() == 0
+                    if torch.randint(low=0, high=2, size=(1,),
+                                      generator=generator).item() == 0
                     else right_start_point
                 )
                 return start_idx, end_idx
@@ -480,7 +485,7 @@ def get_continues_crop_index(
                 return start_idx, end_idx
 
     # shuffle the list of chains
-    chain_shuffle_index = torch.randperm(len(unique_chain_id))
+    chain_shuffle_index = torch.randperm(len(unique_chain_id), generator=generator)
 
     # Visit the chains holding the task window first. crop_size_max shrinks
     # as N_added grows, so a chain visited last is allotted whatever is left
@@ -551,7 +556,7 @@ def get_continues_crop_index(
             low=crop_size_min,
             high=crop_size_max + 1,
             size=(1,),
-            device=tokens.device,
+            generator=generator,
         ).item()
         if window is not None:
             # Take at least the window, up to whatever budget is left. The
@@ -581,7 +586,7 @@ def get_continues_crop_index(
             low=int(low),
             high=int(high) + 1,
             size=(1,),
-            device=tokens.device,
+            generator=generator,
         ).item()
 
         chain_offset = chain_offset_list[idx]
@@ -654,6 +659,7 @@ class CropData(object):
         task_token_mask: Optional[np.ndarray] = None,
         centre_token_mask: Optional[np.ndarray] = None,
         spatial_only: bool = False,
+        seed: Optional[int] = None,
     ) -> None:
         self.crop_size = crop_size
         self.ref_chain_indices = ref_chain_indices
@@ -690,6 +696,28 @@ class CropData(object):
         self.spatial_crop_complete_lig = spatial_crop_complete_lig
         self.drop_last = drop_last
         self.remove_metal = remove_metal
+        # Every random choice the crop makes comes from HERE, not from the
+        # global `random`/`torch` state.
+        #
+        # Without a seed the crop a sample gets depends on how many samples
+        # the worker happened to process before it: ten identical calls for
+        # one row of 5kel gave [0, 0, 39, 39, 0, 0, 0, 0, 39, 39] design
+        # tokens, while the blanker produced 39 every time. The BLANKING was
+        # already reproducible -- it derives its own generator from
+        # (seed, epoch, name, idx) -- so a run could replay which residues
+        # were erased and not which ones survived. That makes an A/B
+        # differing only in a model flag differ in its crops too, and it is
+        # why `data_augmentation.ipynb` could show a different crop for the
+        # same row on a re-run.
+        #
+        # `seed=None` keeps the global streams, so every existing caller and
+        # every test that does not pass one is bit-identical to before.
+        self.seed = seed
+        self.generator = None
+        self.rng = random
+        if seed is not None:
+            self.generator = torch.Generator().manual_seed(int(seed))
+            self.rng = random.Random(int(seed))
 
     def random_crop_method(self) -> str:
         """
@@ -716,7 +744,7 @@ class CropData(object):
             if spatial and sum(w for _, w in spatial) > 0:
                 methods = [m for m, _ in spatial]
                 weights = [w for _, w in spatial]
-        return random.choices(methods, k=1, weights=weights)[0]
+        return self.rng.choices(methods, k=1, weights=weights)[0]
 
     def get_token_dist_mat(self, token_indices_in_ref: np.ndarray) -> np.ndarray:
         """
@@ -884,6 +912,7 @@ class CropData(object):
                 drop_last=self.drop_last,
                 remove_metal=self.remove_metal,
                 task_token_mask=self.task_token_mask,
+                generator=self.generator,
             )
             reference_token_index = -1
 
@@ -929,6 +958,7 @@ class CropData(object):
                 centre_token_mask=centre_token_mask,
                 centre_coords=self.atom_array.coord[
                     self.token_array.get_annotation("centre_atom_index")],
+                generator=self.generator,
             )
         # The guarantee, asserted rather than hoped for: a task token that
         # went in must come out. Silently losing them is the failure this

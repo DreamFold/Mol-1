@@ -53,6 +53,19 @@ basic_configs = {
         "use_coordinates": False,
         "knn": 16,
     },
+    # For SFT: tell the model WHICH residues it is designing. Without it the
+    # only cue is restype == UNK, which also means unresolved / untypeable /
+    # ligand atom.
+    "design_mask_channel": {
+        "enable": False,
+        "n_classes": 2,
+    },
+    # For SFT: tell the model WHERE on the antigen to bind. Without it the
+    # model designs a paratope with no stated target; 84% wrong epitope.
+    "design_epitope_channel": {
+        "enable": False,
+        "n_classes": 3,
+    },
     "lora": {
         "enable": False,
         "rank": 16,
@@ -79,7 +92,7 @@ basic_configs = {
 }
 data_configs = {
     # Data
-    "train_crop_size": 256,
+    "train_crop_size": 512,
     "test_max_n_token": -1,
     "train_lig_atom_rename": False,
     "train_shuffle_mols": False,

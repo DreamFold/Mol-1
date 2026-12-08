@@ -272,6 +272,7 @@ class DataPipeline(object):
         task_token_mask: Optional[np.ndarray] = None,
         centre_token_mask: Optional[np.ndarray] = None,
         spatial_only: bool = False,
+        seed: Optional[int] = None,
     ) -> tuple[str, TokenArray, AtomArray, dict[str, Any], dict[str, Any]]:
         """
         Crop data based on the crop size and reference chain indices.
@@ -337,6 +338,9 @@ class DataPipeline(object):
             task_token_mask=task_token_mask,
             centre_token_mask=centre_token_mask,
             spatial_only=spatial_only,
+            # Per-sample, so the crop is a function of the sample rather
+            # than of how many samples the worker processed before it.
+            seed=seed,
         )
         # Get crop method
         crop_method = crop.random_crop_method()

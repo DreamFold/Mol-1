@@ -36,6 +36,7 @@ from torch.utils.data import Dataset
 from mol.data.constants import EvaluationChainInterface
 from mol.data.core.featurizer import Featurizer
 from mol.data.msa.msa_featurizer import MSAFeaturizer
+from dfutils.sampling import derive
 from mol.data.pipeline.data_pipeline import DataPipeline
 from mol.data.template.template_featurizer import TemplateFeaturizer
 from mol.data.tokenizer import TokenArray
@@ -429,6 +430,21 @@ class BaseSingleDataset(Dataset):
         self, idx: int
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         sample_indice = self._get_sample_indice(idx=idx)
+        # Seeded from the sample's identity, exactly as the blanker is. The
+        # interface branch below picks one CONCRETE chain pair out of the
+        # entity pair, and it used the global `random` -- so the same index
+        # became a different sample depending on how many samples the worker
+        # had already processed. Measured on design_train row 3185 (5kel):
+        # ten identical `process_one` calls alternated between chains
+        # ('M','Q') and ('G','K'), which changed which antibody instance the
+        # blanker chose and therefore whether the sample was `loop_design`
+        # with 39 blanked residues or `full_fold` with none.
+        #
+        # That is upstream of everything: the task, the crop, and any replay
+        # of either. `derive` is the same helper the blanker uses, with its
+        # own salt so the two decisions do not move together.
+        pair_rng = random.Random(derive(self.seed, self.epoch, self.name,
+                                        idx, "chain_pair"))
         if self.bioassembly_dict_dir is not None:
             bioassembly_dict_fpath = os.path.join(
                 self.bioassembly_dict_dir, sample_indice.pdb_id + ".pkl.gz"
@@ -446,7 +462,7 @@ class BaseSingleDataset(Dataset):
             entity1 = sample_indice.entity_1_id
             entity2 = sample_indice.entity_2_id
             chain_pairs = entity_pair_to_chain_pairs.get((entity1, entity2))
-            chain1, chain2 = random.choice(chain_pairs)
+            chain1, chain2 = pair_rng.choice(chain_pairs)
             new_sample_indice = deepcopy(sample_indice)
             new_sample_indice["chain_1_id"] = chain1
             new_sample_indice["chain_2_id"] = chain2
@@ -623,10 +639,21 @@ class BaseSingleDataset(Dataset):
             #   paratope -- bank the whole Fv, centre on the CDRs (today)
             #   loops    -- guarantee only the blanked loops (Task 4b)
             #   none     -- no task mask at all (pre-Task-4b)
+            #   paratope+epitope -- and the marked antigen residues too
+            #                       (Task 4e). Measured on design_demo: with
+            #                       `paratope`, 9 of 14 loop_design samples
+            #                       reach the loss with the WHOLE epitope
+            #                       cropped away, so the epitope channel is
+            #                       mute on two thirds of the samples that
+            #                       could use it. Not the default, because it
+            #                       changes what every design run crops and
+            #                       that has to be an explicit A/B rather
+            #                       than a silent one.
             mode = str(self.design_configs.get("crop_mode", "paratope"))
-            if mode not in ("paratope", "loops", "none"):
+            if mode not in ("paratope", "paratope+epitope", "loops", "none"):
                 raise ValueError(
-                    f"design.crop_mode must be paratope|loops|none, got {mode!r}")
+                    f"design.crop_mode must be paratope|paratope+epitope|"
+                    f"loops|none, got {mode!r}")
             if mode == "none":
                 task_token_mask = centre_token_mask = None
             elif mode == "loops":
@@ -635,6 +662,8 @@ class BaseSingleDataset(Dataset):
                 task_token_mask = blanked.design_mask
                 if blanked.keep_mask is not None:
                     task_token_mask = blanked.keep_mask | blanked.design_mask
+                if mode == "paratope+epitope" and blanked.epitope_mask is not None:
+                    task_token_mask = task_token_mask | blanked.epitope_mask
                 centre_token_mask = blanked.centre_mask
 
         # Crop
@@ -653,6 +682,13 @@ class BaseSingleDataset(Dataset):
             spatial_only=(self.design_schedule is not None
                           and bool(self.design_configs.get(
                               "crop_spatial_only", True))),
+            # The SAME derivation the blanker uses, with a different salt.
+            # Same salt would couple the two: the crop would move whenever
+            # the task did, and a seed that drew `loop_design` would always
+            # draw the same crop with it. Different salt, same inputs --
+            # so the crop is reproducible from (seed, epoch, name, idx)
+            # exactly as the blanking already was.
+            seed=derive(self.seed, self.epoch, self.name, idx, "crop"),
             **self.cropping_configs,
         )
 
@@ -711,6 +747,18 @@ class BaseSingleDataset(Dataset):
             "basic": basic_info,
         }
 
+        # For SFT: one sample's evidence that data.design.* was honoured.
+        # Plain scalars, so `to_device` passes over it and the trainer can
+        # accumulate it without a device in the picture. Emitted from here
+        # rather than recomputed later because this is the only scope that
+        # holds BOTH the blanker's decision and the cropped features -- a
+        # knob can be honoured by the blanker and then undone by the crop,
+        # and only comparing the two tells those apart.
+        if schedule is not None:
+            from mol.design.audit import observe_sample
+
+            data["design"] = observe_sample(blanked, feat)
+
         if return_atom_token_array:
             data["cropped_atom_array"] = cropped_atom_array
             data["cropped_token_array"] = cropped_token_array
@@ -729,6 +777,7 @@ class BaseSingleDataset(Dataset):
         task_token_mask: Optional[np.ndarray] = None,
         centre_token_mask: Optional[np.ndarray] = None,
         spatial_only: bool = False,
+        seed: Optional[int] = None,
     ) -> tuple[str, TokenArray, AtomArray, dict[str, Any], dict[str, Any]]:
         """
         Crops the bioassembly data based on the specified configurations.
@@ -751,6 +800,7 @@ class BaseSingleDataset(Dataset):
             task_token_mask=task_token_mask,
             centre_token_mask=centre_token_mask,
             spatial_only=spatial_only,
+            seed=seed,
         )
 
     def _get_sample_indice(self, idx: int) -> pd.Series:
@@ -1240,6 +1290,22 @@ def get_sample_weights(
         raise ValueError(f"Unknown sampler type: {sampler_type}")
 
 
+def _has_design_roles(indices_fpath: Union[str, Path]) -> bool:
+    """Does this prepared index carry the `design_role` column?
+
+    Reads the header only. Used to decide whether a TEST set was prepared
+    with `--cdr_annotations`: enabling the blanker on one that was not also
+    enables a row filter that raises on the missing column.
+    """
+    from mol.design.cdr import DESIGN_ROLE_COLUMN
+
+    try:
+        header = pd.read_csv(indices_fpath, nrows=0)
+    except Exception:  # noqa: BLE001 - a missing/odd index fails louder later
+        return False
+    return DESIGN_ROLE_COLUMN in header.columns
+
+
 def get_datasets(
     configs: ConfigDict, error_dir: Optional[str]
 ) -> tuple[WeightedMultiDataset, dict[str, BaseSingleDataset]]:
@@ -1318,6 +1384,35 @@ def get_datasets(
             config_dict, dataset_name=test_name, stage="test"
         )
         dataset_param["ref_pos_augment"] = data_config.get("test_ref_pos_augment", True)
+        # Subsampling, which the train branch already had and the test
+        # branch did not. An eval runs the FULL sampler -- N_sample 5 x
+        # N_step 200 = 1,000 sequential denoiser calls per structure -- so
+        # 133 structures is a long job to repeat every `eval_interval`
+        # steps. `limits` makes the eval a fixed, declared subset instead
+        # of an all-or-nothing choice. -1 keeps every structure.
+        dataset_param["limits"] = config_dict.get("limits", -1)
+        # For SFT: the eval set needs the blanker too, or it measures plain
+        # folding and `design_sequence_loss` has nothing to grade -- which
+        # is three of Stage 1c's five success criteria.
+        #
+        # Safe for the stock test sets: `blank_sample` returns `full_fold`
+        # untouched when a structure carries no antibody annotation
+        # (blank.py:263), and only a set prepared with `--cdr_annotations`
+        # has one. So a folding eval set is bit-identical to before.
+        #
+        # The seed is fixed and separate from the training seed, so the
+        # eval draws the SAME tasks at every evaluation -- otherwise the
+        # metric moves because the questions changed, not the model.
+        #
+        # Attached only to a set that was PREPARED for design. Blanking is
+        # harmless on a folding set, but switching it on also switches on
+        # the `design_role` row filter in `read_indices_list`, which RAISES
+        # when the column is absent -- so a design run that leaves
+        # `data.test_sets` at its stock value would die at dataset
+        # construction rather than evaluate as before.
+        if _has_design_roles(dataset_param["indices_fpath"]):
+            dataset_param["design"] = data_config.get("design", None)
+            dataset_param["seed"] = int(data_config.get("test_design_seed", 0))
         test_dataset = BaseSingleDataset(**dataset_param)
         test_datasets[test_name] = test_dataset
     return train_dataset, test_datasets

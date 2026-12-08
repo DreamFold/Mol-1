@@ -45,9 +45,10 @@ flags:
   use_wandb: true
 
   # -- schedule
-  max_steps: 2000
-  eval_interval: 0          # no holdout index yet; see data.test_sets
-  log_interval: 10
+  max_steps: 1000
+  eval_first: true
+  eval_interval: 100
+  log_interval: 1
   checkpoint_interval: 200
   warmup_steps: 50
 
@@ -85,6 +86,8 @@ flags:
   ema_mutable_param_keywords:
     - lora_
     - design_sequence_head
+    - design_mask_channel
+    - design_epitope_channel
 
   # -- the data. `design_train` is declared in mol/config/data.py beside the
   # other datasets, so its paths follow MOL_ROOT_DIR and the run's own config
@@ -92,17 +95,5 @@ flags:
   # paths underneath it.
   data.train_sets:
     - design_train
-  # NO EVAL SET. design_train/indices.csv is the TRAIN split -- none of the
-  # 133 ids in design_train/holdout.txt appear in it -- and no prepared index
-  # exists for the holdout. Mol-1's default test set points at an index this
-  # cache does not have, so leaving it set crashes at the first eval.
-  # Empty test_sets builds no test dataset (dataset.py:1308) and
-  # eval_interval 0 skips the eval branch (train.py:726).
-  # This must be built before any held-out number is quoted.
   data.test_sets: []
-
-  # -- capacity
-  train_crop_size: 384
-  diffusion_batch_size: 48
   dtype: bf16
-  model.N_cycle: 4

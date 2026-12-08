@@ -24,7 +24,7 @@ import hashlib
 import logging
 import os
 from contextlib import nullcontext
-from typing import Any, Dict, Mapping, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -55,6 +55,58 @@ from mol.runner.ema import EMAWrapper
 os.environ["WANDB_CONSOLE"] = "off"
 
 
+#: W&B builds a section from the text before the first "/", so every key the
+#: metric aggregator emits as `train/...` lands in one undifferentiated
+#: "train" panel. The design objective then sits scattered among eleven
+#: folding losses, and its diagnostics -- recovery, perplexity, how many
+#: residues were even graded -- are the numbers a reader actually scans.
+#:
+#: Route them to `design/` instead, where the conformance counters already
+#: live, so the whole design picture reads as one section.
+#: W&B builds a section from the text before the first "/", so naming the
+#: eval namespace after the dataset put held-out metrics in a section called
+#: `design_eval` -- a name that describes the data rather than the thing a
+#: reader is looking for. Everything evaluated goes under `eval/`.
+EVAL_METRIC_NAMESPACE = "eval"
+
+
+def eval_namespace(test_name: str, n_test_sets: int) -> str:
+    """W&B namespace for one test set's metrics.
+
+    One test set -- the usual case -- gives a flat `eval/...`. With several,
+    the dataset name becomes a sub-path (`eval/<name>/...`) so the section
+    is still `eval` while the keys stay distinct.
+
+    That distinction is load-bearing, not cosmetic: `SimpleMetricAggregator`
+    is created ONCE outside the per-dataset loop and `calc()` is called
+    inside it, so two datasets sharing a namespace would have the second
+    `calc()` silently average over both.
+    """
+    if n_test_sets <= 1:
+        return EVAL_METRIC_NAMESPACE
+    return f"{EVAL_METRIC_NAMESPACE}/{test_name}"
+
+
+DESIGN_METRIC_NAMESPACE = "design"
+
+
+def design_metric_name(key: str) -> Optional[str]:
+    """The shortened key for a design metric, or None if `key` is not one.
+
+    `aggregate_losses` names sub-metrics `f"{loss_name}/{key}"`, so the
+    prefix is redundant once the namespace carries it: `design/recovery`
+    rather than `design/design_sequence_loss/recovery`.
+    """
+    if key == "design_sequence_loss":
+        return "sequence_loss"
+    if key == "weighted_design_sequence_loss":
+        return "weighted_sequence_loss"
+    prefix = "design_sequence_loss/"
+    if key.startswith(prefix):
+        return key[len(prefix):]
+    return None
+
+
 class MolTrainer(object):
     """
     Trains and evaluates a Mol-1 model.
@@ -69,6 +121,17 @@ class MolTrainer(object):
         # The returned flags say what is actually on, which the checkpoint
         # load below reads to decide whether a non-strict load is expected.
         self.design_switches = design.check_config(configs)
+
+        # For SFT: does the pipeline produce the data.design.* that was
+        # asked for? Accumulated over every batch this rank draws and
+        # logged beside the losses, because a schedule that quietly never
+        # fires is indistinguishable from one that does by any other signal
+        # the run emits.
+        self.design_audit = None
+        if bool(configs.data.design.enable):
+            from mol.design.audit import DesignAudit
+
+            self.design_audit = DesignAudit(configs.data.design.to_dict())
         self.init_env()
         self.init_basics()
         self.init_log()
@@ -134,7 +197,11 @@ class MolTrainer(object):
             self.wandb.init(
                 project=self.configs.project,
                 name=self.run_name,
-                config=vars(self.configs),
+                # to_dict, not vars: vars() dumps the ConfigDict's own
+                # attributes (_fields, _locked, _sort_keys...) with the
+                # real config buried inside _fields as YAML strings,
+                # which makes the run config unreadable in the UI.
+                config=self.configs.to_dict(),
                 id=self.configs.wandb_id or None,
                 # With a stable id from the launcher, a restarted run appends
                 # to one chart instead of starting a second one beside it.
@@ -221,6 +288,9 @@ class MolTrainer(object):
             # Keeps `design_sequence_head` trainable -- see
             # lora.DEFAULT_ALSO_TRAINABLE. A frozen head sits at its zero init
             # and `sequence_loss` reads ln(20) = 2.9957 forever.
+            # The design modules are trained from scratch, so they must
+            # survive mark_only_lora_trainable's freeze. A frozen zero-init
+            # channel is silent: it stays an exact no-op for ever.
             lora.mark_only_lora_trainable(self.raw_model)
             self.print(str(self.lora_report))
             self.print(lora.trainable_parameter_summary(self.raw_model))
@@ -232,12 +302,12 @@ class MolTrainer(object):
             # modifies on 14 of 445 matrices, peaking 18x -- that is
             # replacement, not adaptation -- and this config ships `lr`
             # at 1.8e-3.
-            if self.configs.adam.lr != lora_cfg.lr:
+            was = self.configs.adam.lr
+            changed = lora.apply_lr(self.configs, lora_cfg.lr)
+            if changed:
                 self.print(
-                    f"LoRA: overriding lr {self.configs.adam.lr} -> "
-                    f"{lora_cfg.lr} (lora.lr) for the adapters and heads")
-                self.configs.adam.lr = lora_cfg.lr
-                self.configs.lr = lora_cfg.lr
+                    f"LoRA: overriding lr {was} -> {lora_cfg.lr} (lora.lr) "
+                    f"for the adapters and heads; set {changed}")
 
         self.use_ddp = False
         if DIST_WRAPPER.world_size > 1:
@@ -387,6 +457,8 @@ class MolTrainer(object):
             expected_new = [
                 name for name, on in (
                     ("design_sequence_head", self.design_switches.get("sequence_head")),
+                    ("design_mask_channel", self.design_switches.get("mask_channel")),
+                    ("design_epitope_channel", self.design_switches.get("epitope")),
                     ("lora_", self.design_switches.get("lora")),
                 ) if on
             ]
@@ -607,7 +679,16 @@ class MolTrainer(object):
                 simple_metrics = {}
                 with enable_amp:
                     # Model forward
-                    batch, _ = self.model_forward(batch, mode=mode)
+                    batch, forward_log = self.model_forward(batch, mode=mode)
+                    # Surface whether this sample was scored against a
+                    # CROPPED label with chain permutation skipped. The
+                    # forward's log_dict is otherwise discarded here, and
+                    # that flag is a caveat on every other eval number --
+                    # it belongs beside them, not in a comment.
+                    if "eval_cropped_label" in forward_log:
+                        simple_metrics["eval_cropped_label"] = forward_log[
+                            "eval_cropped_label"
+                        ]
                     # Loss forward
                     _, loss_dict, batch = self.get_loss(batch, mode="eval")
                     # lDDT metrics
@@ -620,8 +701,14 @@ class MolTrainer(object):
 
                 # Update metric aggregator
                 for key, value in simple_metrics.items():
+                    # Same shortening on the eval side, so a reader can put
+                    # `design/recovery` next to `design_eval/recovery` and
+                    # see one quantity rather than two spellings of it.
+                    short = design_metric_name(key)
                     simple_metric_wrapper.add(
-                        f"{ema_suffix}{key}", value, namespace=test_name
+                        f"{ema_suffix}{short if short is not None else key}",
+                        value,
+                        namespace=eval_namespace(test_name, len(self.test_dls)),
                     )
 
                 del batch, simple_metrics
@@ -692,9 +779,17 @@ class MolTrainer(object):
             self.lr_scheduler.step()
 
         for key, value in loss_dict.items():
+            # The filter runs on the ORIGINAL key: every design sub-metric
+            # happens to contain "loss" via its prefix, and renaming first
+            # would drop `recovery` and `n_residues` entirely.
             if "loss" not in key:
                 continue
-            self.train_metric_wrapper.add(key, value, namespace="train")
+            short = design_metric_name(key)
+            if short is None:
+                self.train_metric_wrapper.add(key, value, namespace="train")
+            else:
+                self.train_metric_wrapper.add(
+                    short, value, namespace=DESIGN_METRIC_NAMESPACE)
         torch.cuda.empty_cache()
 
     def run(self) -> None:
@@ -736,6 +831,8 @@ class MolTrainer(object):
                 step_need_eval &= is_update_step
                 step_need_save &= is_update_step
 
+                if self.design_audit is not None:
+                    self.design_audit.observe(batch.get("design"))
                 batch = to_device(batch, self.device)
                 self.train_step(batch)
                 if use_ema and is_update_step:
@@ -743,6 +840,12 @@ class MolTrainer(object):
 
                 if step_need_log or is_last_step:
                     metrics = self.train_metric_wrapper.calc()
+                    if self.design_audit is not None:
+                        # Cumulative over the run, not windowed like the
+                        # losses: a share of 0.075 needs hundreds of draws
+                        # before a deviation means anything, so a per-window
+                        # rate would be noise for the first thousand steps.
+                        metrics.update(self.design_audit.metrics())
                     self.print(f"Step {self.step} train metrics: {metrics}")
                     last_lr = self.lr_scheduler.get_last_lr()
                     if DIST_WRAPPER.rank == 0:
@@ -756,6 +859,13 @@ class MolTrainer(object):
                             self.wandb.log(metrics, step=self.step)
 
                 if step_need_save or is_last_step:
+                    # Low cadence on purpose: the audit is cumulative, so
+                    # warning every log step would repeat one complaint
+                    # hundreds of times and train the reader to ignore it.
+                    if (self.design_audit is not None
+                            and DIST_WRAPPER.rank == 0
+                            and self.design_audit.n >= 200):
+                        self.design_audit.warn()
                     self.save_checkpoint()
                     if use_ema:
                         self.ema_wrapper.apply_shadow()

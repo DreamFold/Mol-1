@@ -384,3 +384,55 @@ class TestTargetSets(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             lora.resolve_targets("everything")
         self.assertIn("attention+transitions", str(ctx.exception))
+
+
+class TestApplyLr:
+    """
+    xid 334 trained its adapters at 1.8e-3 while logging
+    "overriding lr 0.0018 -> 0.0003". Setting `lr` and `adam.lr` is not
+    enough: `af3_lr_scheduler.lr` is a GlobalConfigValue resolved at parse
+    time, and AlphaFold3LRScheduler rewrites every param group from its own
+    copy, so the scheduler beats the optimizer.
+    """
+
+    def _configs(self):
+        from mol.config.base import configs as base
+        from mol.config.data import data_configs
+        from mol.config.parser import parse_configs
+
+        return parse_configs({**base, "data": data_configs}, arg_str="",
+                             fill_required_with_null=True)
+
+    def test_the_scheduler_lr_is_updated_not_just_the_optimizer(self):
+        from mol.model.lora import apply_lr
+
+        c = self._configs()
+        assert c.af3_lr_scheduler.lr == c.lr == c.adam.lr      # all 1.8e-3
+        apply_lr(c, 3e-4)
+        assert c.af3_lr_scheduler.lr == 3e-4, "the scheduler still wins"
+        assert c.lr == 3e-4 and c.adam.lr == 3e-4
+
+    def test_every_lr_the_trainer_reads_is_covered(self):
+        """A new lr-bearing config block must be added to LR_KEYS."""
+        from mol.model.lora import LR_KEYS, apply_lr
+
+        c = self._configs()
+        apply_lr(c, 3e-4)
+        stale = [k for k, v in c.to_dict().items()
+                 if isinstance(v, dict) and isinstance(v.get("lr"), float)
+                 and v["lr"] != 3e-4 and k != "lora"]
+        assert not stale, f"lr not overridden in {stale}; add them to {LR_KEYS}"
+
+    def test_it_reports_what_it_changed(self):
+        from mol.model.lora import apply_lr
+
+        c = self._configs()
+        assert "af3_lr_scheduler.lr" in apply_lr(c, 3e-4)
+        assert apply_lr(c, 3e-4) == []        # idempotent, nothing left to do
+
+    def test_a_missing_block_is_skipped_not_created(self):
+        from mol.model.lora import apply_lr
+
+        c = self._configs()
+        apply_lr(c, 3e-4, keys=("lr", "no_such_block.lr"))
+        assert "no_such_block" not in c.to_dict()

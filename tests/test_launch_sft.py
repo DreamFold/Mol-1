@@ -56,8 +56,11 @@ class TestShippedSpec:
         its initialisation while the training curve looks fine."""
         _, argv = sft.build_spec(_args())
         value = argv[argv.index("--ema_mutable_param_keywords") + 1]
-        assert value == "lora_,design_sequence_head"
+        # Assert the JOIN, not the membership: the list grows as design
+        # modules are added, but a space in it is always the bug.
         assert " " not in value
+        assert set(value.split(",")) >= {"lora_", "design_sequence_head"}
+        assert all(value.split(","))          # no empty element from a stray comma
 
     def test_the_spec_carries_no_run_name(self):
         """
@@ -102,6 +105,24 @@ class TestValidators:
             sft.check_design_consistency({
                 "design_sequence_head.enable": True, "load_strict": False,
                 "ema_decay": 0.999, "ema_mutable_param_keywords": ["lora_"]})
+
+    def test_a_loss_weight_with_no_head_is_refused_at_submit(self):
+        """
+        mol.design.check_config raises on this too, but on the WORKER -- it
+        cost two cluster round-trips for one missing --set. The head being
+        off is exactly the case an `if not (head or lora): return` would
+        skip, so this is checked before that early return.
+        """
+        with pytest.raises(LaunchConfigError, match="nothing will emit"):
+            sft.check_design_consistency({
+                "loss.weight.design_sequence": 1.0,
+                "design_sequence_head.enable": False,
+                "lora.enable": False})
+
+    def test_a_zero_weight_with_no_head_is_fine(self):
+        sft.check_design_consistency({
+            "loss.weight.design_sequence": 0,
+            "design_sequence_head.enable": False, "lora.enable": False})
 
     def test_design_run_with_prot_msa_is_refused(self):
         """

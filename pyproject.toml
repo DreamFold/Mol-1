@@ -116,7 +116,7 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 include = ["mol*"]
-exclude = ["assets*", "docs*", "examples*", "scripts*", "tests*", "plans*"]
+exclude = ["assets*", "docs*", "examples*", "scripts*", "tests*", "plans*", "dataprep*"]
 
 [tool.setuptools.package-data]
 # The Fast LayerNorm CUDA sources are compiled at first use, so they must ship

@@ -93,7 +93,12 @@ def main() -> int:
         if not instances:
             stats["no_instance"] += 1
             continue
-        chains = np.asarray(array.label_asym_id).astype(str)
+        # chain_id, NOT label_asym_id: `ResolvedInstance.antibody` holds
+        # chain_ids (mol/design/cdr.py), and the parser renames chains when
+        # it builds the bioassembly -- so matching labels here selects the
+        # wrong atoms, or none, and reports "ZERO CDR groups" on data that
+        # is perfectly fine.
+        chains = np.asarray(array.chain_id).astype(str)
         group = np.asarray(array.get_annotation(GROUP_ANNOTATION))
         for instance in instances:
             mine = np.isin(chains, list(instance["antibody"]))
@@ -156,7 +161,9 @@ def main() -> int:
             wants = expected.get(pdb_id_of(path), set())
             if not wants:
                 continue
-            chains = np.asarray(array.label_asym_id).astype(str)
+            # chain_id again: a label is shared by every symmetry copy, so
+            # grouping by it merges copies into one pseudo-chain.
+            chains = np.asarray(array.chain_id).astype(str)
             group = np.asarray(array.get_annotation(GROUP_ANNOTATION))
             names = np.asarray(array.get_annotation("cano_seq_resname")).astype(str)
             seq_ids = np.asarray(array.label_seq_id).astype(str)
