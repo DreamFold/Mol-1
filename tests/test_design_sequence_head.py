@@ -35,7 +35,7 @@ LN20 = math.log(20)
 
 def _head(**kw):
     torch.manual_seed(0)
-    return SequenceHead(c_s=C_S, **kw)
+    return SequenceHead(c_in=C_S, **kw)
 
 
 def _batch(n_token=8, n_design=3):
@@ -102,7 +102,7 @@ class TestZeroInit(unittest.TestCase):
         self.assertAlmostEqual(float(metrics["perplexity"]), 20.0, places=3)
 
     def test_the_head_is_about_eight_thousand_parameters(self):
-        head = SequenceHead(c_s=384)
+        head = SequenceHead(c_in=384)
         n = sum(p.numel() for p in head.parameters())
         self.assertEqual(n, 384 * 2 + (384 * 20 + 20))
         self.assertLess(n, 10_000)
@@ -201,7 +201,7 @@ class TestItActuallyLearns(unittest.TestCase):
 
     def test_the_loss_falls_from_ln20_when_trained(self):
         torch.manual_seed(0)
-        head = SequenceHead(c_s=C_S)
+        head = SequenceHead(c_in=C_S)
         s = torch.randn(4, C_S)
         targets = torch.tensor([3, 11, 0, 17])
         design = torch.ones(4, dtype=torch.bool)
@@ -222,7 +222,7 @@ class TestItActuallyLearns(unittest.TestCase):
         # Their identity is an input. Scoring the model for echoing it would
         # reward copying and dilute the gradient by an order of magnitude.
         torch.manual_seed(0)
-        head = SequenceHead(c_s=C_S)
+        head = SequenceHead(c_in=C_S)
         s = torch.randn(6, C_S)
         design = torch.tensor([True, True, False, False, False, False])
         a = torch.tensor([3, 11, 5, 5, 5, 5])
@@ -230,26 +230,6 @@ class TestItActuallyLearns(unittest.TestCase):
         loss_a, _ = sequence_loss(head(s), a, design)
         loss_b, _ = sequence_loss(head(s), b, design)
         self.assertEqual(float(loss_a), float(loss_b))
-
-
-class TestGeometryFlagIsHonest(unittest.TestCase):
-    """c_geom is plumbed but its feature extractor is not ported."""
-
-    def test_a_c_geom_head_refuses_to_run_without_geometry(self):
-        head = SequenceHead(c_s=C_S, c_geom=4)
-        with self.assertRaises(ValueError):
-            head(torch.randn(3, C_S))
-
-    def test_a_trunk_only_head_refuses_geometry_it_would_ignore(self):
-        head = SequenceHead(c_s=C_S, c_geom=0)
-        with self.assertRaises(ValueError):
-            head(torch.randn(3, C_S), geom=torch.randn(3, 4))
-
-    def test_geometry_broadcasts_across_a_sample_axis(self):
-        head = SequenceHead(c_s=C_S, c_geom=4)
-        s = torch.randn(1, 5, C_S)
-        geom = torch.randn(3, 5, 4)
-        self.assertEqual(head(s, geom).shape, (3, 5, N_CLASSES))
 
 
 class TestSampleAxisBroadcast(unittest.TestCase):

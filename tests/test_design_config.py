@@ -149,7 +149,7 @@ class TestPreflight(unittest.TestCase):
     def test_all_off_is_a_no_op(self):
         from mol.design import check_config
         self.assertEqual(check_config(build()),
-                         {"sequence_head": False, "lora": False, "mask_channel": False, "epitope": False})
+                         {"sequence_head": False, "lora": False, "mask_channel": False, "epitope": False, "codebook": False})
 
     def test_loss_weight_without_a_head_raises(self):
         # Nothing would ever emit sequence logits.
@@ -184,7 +184,7 @@ class TestPreflight(unittest.TestCase):
         out = check_config(build("--design_sequence_head.enable true "
                                  "--loss.weight.design_sequence 0.5 "
                                  "--load_strict false --ema_decay 0.999"))
-        self.assertEqual(out, {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False})
+        self.assertEqual(out, {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False, "codebook": False})
 
     def test_a_correct_design_config_passes(self):
         from mol.design import check_config
@@ -193,7 +193,7 @@ class TestPreflight(unittest.TestCase):
             "--loss.weight.design_sequence 0.5 --load_strict false "
             "--ema_decay 0.999 "
             "--ema_mutable_param_keywords lora_,design_sequence_head"))
-        self.assertEqual(out, {"sequence_head": True, "lora": True, "mask_channel": False, "epitope": False})
+        self.assertEqual(out, {"sequence_head": True, "lora": True, "mask_channel": False, "epitope": False, "codebook": False})
 
     def test_a_head_with_zero_weight_warns_but_does_not_raise(self):
         # The design_sequence = 0 A/B control is a legitimate configuration.
@@ -237,7 +237,51 @@ class TestPreflightTask5(unittest.TestCase):
     def test_the_full_task5_config_passes(self):
         from mol.design import check_config
         self.assertEqual(check_config(build(self.BASE)),
-                         {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False})
+                         {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False, "codebook": False})
+
+
+class TestPreflightFvTrim(unittest.TestCase):
+    """`crop_to_fv` with no spans table is a trim that never runs.
+
+    `dataset.py:373` reads an empty `fv_spans_path` as "no spans" and
+    disables the trim without a word, so the run keeps both constant domains
+    in the crop and the antigen gets a fraction of the budget the config
+    implies. Measured on xid 389: not one residue trimmed in 44 samples.
+    """
+
+    ON = "--data.design.enable true --data.design.crop_to_fv true "
+
+    def test_crop_to_fv_without_a_spans_path_is_refused(self):
+        from mol.design import DesignConfigError, check_config
+        with self.assertRaises(DesignConfigError) as caught:
+            check_config(build(self.ON))
+        self.assertIn("fv_spans_path", str(caught.exception))
+
+    def test_a_spans_path_that_does_not_exist_is_refused(self):
+        """Read lazily at the first sample, so otherwise it surfaces as a
+        dataloader worker crash minutes in."""
+        from mol.design import DesignConfigError, check_config
+        with self.assertRaises(DesignConfigError) as caught:
+            check_config(build(self.ON + "--data.design.fv_spans_path /nope.parquet"))
+        self.assertIn("does not exist", str(caught.exception))
+
+    def test_a_real_spans_path_passes(self):
+        import tempfile
+        from mol.design import check_config
+        with tempfile.NamedTemporaryFile(suffix=".parquet") as handle:
+            check_config(build(self.ON
+                               + f"--data.design.fv_spans_path {handle.name}"))
+
+    def test_turning_the_trim_off_passes(self):
+        from mol.design import check_config
+        check_config(build("--data.design.enable true "
+                           "--data.design.crop_to_fv false"))
+
+    def test_the_guard_is_silent_when_blanking_is_off(self):
+        """A folding run carries the default `crop_to_fv: True` and has no
+        blanker, so it must not be refused."""
+        from mol.design import check_config
+        check_config(build(""))
 
 
 class TestPreflightLoRA(unittest.TestCase):
@@ -254,7 +298,7 @@ class TestPreflightLoRA(unittest.TestCase):
         from mol.design import check_config
         for targets in ("attention", "attention+transitions"):
             out = check_config(build(self.BASE + f"--lora.targets {targets}"))
-            self.assertEqual(out, {"sequence_head": False, "lora": True, "mask_channel": False, "epitope": False})
+            self.assertEqual(out, {"sequence_head": False, "lora": True, "mask_channel": False, "epitope": False, "codebook": False})
 
     def test_a_zero_rank_is_refused(self):
         from mol.design import DesignConfigError, check_config

@@ -20,6 +20,7 @@ from mol.design.blank import (
     IGNORE_INDEX,
     blank_sample,
 )
+from mol.design import codebook
 from mol.design.cdr import GROUP_ANNOTATION, INSTANCES_KEY
 
 ONLY_DESIGN = TaskSchedule({"loop_design": 1.0})
@@ -30,16 +31,22 @@ SIDE = {"TRP": ["CB", "CG", "CD1", "CD2"], "TYR": ["CB", "CG"],
         "GLY": [], "ALA": ["CB"], "SER": ["CB", "OG"]}
 
 
-def make_system(residues, instances, chain_x=None, entities=None):
+def make_system(residues, instances, chain_x=None, entities=None, side=None):
     """residues = [(chain, seq_id, res_name, cdr_group), ...] -> bioassembly dict.
+
+    `side` overrides the per-residue side-chain atom names. The default
+    SIDE is deliberately too short to be a real residue, which is fine for
+    the sequence path but not for the codebook, whose layout is keyed on the
+    real heavy-atom count -- so the codebook tests pass their own.
 
     `chain_x` places a chain along x, in angstrom: context is decided by
     geometry at load time now, so a test that cares about it has to say
     where its chains are. Default 0 puts everything on top of everything.
     """
+    side = SIDE if side is None else side
     rows = []
     for chain, seq, name, group in residues:
-        for atom in list(BACKBONE_ATOMS) + SIDE.get(name, []):
+        for atom in list(BACKBONE_ATOMS) + side.get(name, []):
             rows.append((chain, str(seq), name, atom, group))
     n = len(rows)
     array = AtomArray(n)
@@ -68,7 +75,7 @@ def make_system(residues, instances, chain_x=None, entities=None):
     # ref_pos is the CCD ideal conformer of the TRUE residue, which is a
     # perfect codebook for identity -- give each residue type a distinct
     # one so a test can tell whether blanking erased it.
-    offset = {name: float(i + 1) for i, name in enumerate(sorted(SIDE))}
+    offset = {name: float(i + 1) for i, name in enumerate(sorted(side))}
     array.set_annotation("ref_pos", np.array(
         [[offset.get(r[2], 0.0), 0.0, 0.0] for r in rows], dtype=np.float32))
     array.set_annotation("label_entity_id", np.array(
@@ -76,10 +83,10 @@ def make_system(residues, instances, chain_x=None, entities=None):
 
     tokens, cursor = [], 0
     for chain, seq, name, group in residues:
-        size = len(BACKBONE_ATOMS) + len(SIDE.get(name, []))
+        size = len(BACKBONE_ATOMS) + len(side.get(name, []))
         token = Token(STD_RESIDUES.get(name, 20))
         token.atom_indices = list(range(cursor, cursor + size))
-        token.atom_names = list(BACKBONE_ATOMS) + SIDE.get(name, [])
+        token.atom_names = list(BACKBONE_ATOMS) + side.get(name, [])
         token.centre_atom_index = cursor + 1          # CA
         tokens.append(token)
         cursor += size
@@ -543,3 +550,195 @@ class TestReferenceConformerLeak(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Real heavy-atom counts, so a residue actually matches its codeword. The
+# names past the backbone do not matter to the codebook -- only how many
+# there are and that they sit away from the backbone -- so they are
+# generic. The default SIDE above is deliberately NOT a real residue.
+CODEBOOK_SIDE = {
+    name: [f"S{i}" for i in range(codebook.n_real(name) - 4)]
+    for name in codebook.CODEWORD
+}
+
+
+def codebook_fab(side=None):
+    """One Fab whose designable residues have real heavy-atom counts."""
+    system = make_system(
+        [("H", 26, "TRP", 1), ("H", 27, "GLY", 1), ("H", 28, "TYR", 1),
+         ("H", 50, "SER", 2), ("H", 99, "ALA", 3),
+         ("H", 10, "TYR", 0),
+         ("A", 5, "SER", 0), ("A", 6, "ALA", 0)],
+        [{"antibody": ["H"], "antigen": ["A"]}],
+        side=side or CODEBOOK_SIDE)
+    # Geometry matters here in a way it does not for the sequence path,
+    # because the decoder reads it. Two requirements, and the fixture is
+    # wrong without either: the four backbone atoms must be DISTINCT, or a
+    # slot parked on O is equidistant from N and `argmin` calls it N; and
+    # side-chain atoms must be further than DECODE_THRESHOLD from all four,
+    # or a real atom is miscounted as parked.
+    array = system["atom_array"]
+    coord = np.asarray(array.coord).copy()
+    names = np.asarray(array.atom_name).astype(str)
+    for slot, atom in enumerate(BACKBONE_ATOMS):
+        coord[names == atom, 2] = 1.5 * slot
+    side_atom = ~np.isin(names, BACKBONE_ATOMS)
+    coord[side_atom, 1] = 5.0 + np.arange(int(side_atom.sum()))
+    array.coord = coord
+    return system
+
+
+class TestCodebookIdentity(unittest.TestCase):
+    """`identity="codebook"` must change the data path, not just the flag.
+
+    Checked end to end on real prepared bioassemblies too (727/727 designed
+    residues round-tripped); these pin the same properties cheaply.
+    """
+
+    def _design(self, **kwargs):
+        system = codebook_fab()
+        result = blank_sample(system, rng(0), ONLY_DESIGN,
+                              loop_design_rate=1.0, mask_full_prob=1.0,
+                              identity="codebook", **kwargs)
+        return system, result
+
+    def _designed_tokens(self, system):
+        mask = np.asarray(
+            system["atom_array"].get_annotation("design_mask")).astype(bool)
+        return [t for t in system["token_array"] if mask[t.atom_indices[0]]]
+
+    def test_every_designed_residue_has_exactly_the_slot_count(self):
+        system, _ = self._design()
+        tokens = self._designed_tokens(system)
+        self.assertTrue(tokens, "nothing was designed")
+        for token in tokens:
+            self.assertEqual(len(token.atom_indices), codebook.N_SLOTS)
+
+    def test_the_slots_are_named_by_POSITION_not_by_atom(self):
+        system, _ = self._design()
+        names = np.asarray(system["atom_array"].atom_name).astype(str)
+        for token in self._designed_tokens(system):
+            self.assertEqual(list(names[token.atom_indices]),
+                             list(codebook.slot_names()))
+
+    def test_the_input_restype_is_UNK_so_the_name_leaks_nothing(self):
+        system, _ = self._design()
+        resname = np.asarray(
+            system["atom_array"].cano_seq_resname).astype(str)
+        for token in self._designed_tokens(system):
+            self.assertEqual(set(resname[token.atom_indices]), {BLANK_RESNAME})
+
+    def test_the_coordinates_decode_back_to_the_native_residue(self):
+        """The whole point: identity survives in the TARGET geometry."""
+        system, _ = self._design()
+        array = system["atom_array"]
+        clone = np.asarray(array.get_annotation("restype_clone"))
+        inverse = {v: k for k, v in STD_RESIDUES.items()}
+        decoded = 0
+        for token in self._designed_tokens(system):
+            coords = np.asarray(array.coord)[token.atom_indices][None]
+            self.assertEqual(
+                codebook.decode_residue(coords)[0],
+                inverse[int(clone[token.centre_atom_index])])
+            decoded += 1
+        self.assertEqual(decoded, len(self._designed_tokens(system)))
+
+    def test_the_side_chain_SURVIVES_unlike_the_sequence_path(self):
+        """The failure that killed `rilango/sft_bk`, pinned as a test."""
+        system, _ = self._design()
+        array = system["atom_array"]
+        clone = np.asarray(array.get_annotation("restype_clone"))
+        inverse = {v: k for k, v in STD_RESIDUES.items()}
+        for token in self._designed_tokens(system):
+            native = inverse[int(clone[token.centre_atom_index])]
+            coords = np.asarray(array.coord)[token.atom_indices][None]
+            parked = int(codebook.decode_counts(coords).sum())
+            # Slots NOT parked on the backbone are the real side chain.
+            self.assertEqual(codebook.N_SLOTS - parked,
+                             codebook.n_real(native),
+                             f"{native} lost side-chain atoms")
+        # and the sequence path still trims to the backbone
+        plain = make_system(
+            [("H", 26, "TRP", 1), ("A", 5, "SER", 0)],
+            [{"antibody": ["H"], "antigen": ["A"]}], side=CODEBOOK_SIDE)
+        blank_sample(plain, rng(0), ONLY_DESIGN, loop_design_rate=1.0,
+                     mask_full_prob=1.0, identity="sequence")
+        trimmed = np.asarray(plain["atom_array"].atom_name).astype(str)
+        design = np.asarray(
+            plain["atom_array"].get_annotation("design_mask")).astype(bool)
+        self.assertEqual(set(trimmed[design]), set(BACKBONE_ATOMS))
+
+    def test_every_annotation_is_as_long_as_the_gathered_array(self):
+        """The gather DUPLICATES rows, so `keep` no longer sizes the output.
+
+        Found end to end: the epitope marks were still indexed with `keep`
+        and biotite raised on the length mismatch. A per-atom annotation
+        written against the wrong length is the class of bug this pins.
+        """
+        system, _ = self._design(specify_binding_sites=True)
+        array = system["atom_array"]
+        for name in array.get_annotation_categories():
+            self.assertEqual(len(array.get_annotation(name)), array.array_length(),
+                             f"{name} is not one value per atom")
+
+    def test_the_default_reference_arm_zeroes_every_designed_slot(self):
+        """boltzgen's rule, and the default: `masker.py:222-255` zeroes
+        `ref_pos` for every designed atom, backbone included, because the
+        backbone conformer differs between residue types too."""
+        system, _ = self._design()
+        ref = np.asarray(system["atom_array"].ref_pos)
+        for token in self._designed_tokens(system):
+            np.testing.assert_array_equal(
+                ref[token.atom_indices],
+                np.zeros((codebook.N_SLOTS, 3), dtype=ref.dtype))
+
+    def test_the_unk_arm_keeps_the_backbone_and_zeroes_the_surplus(self):
+        from mol.design.blank import _unk_reference
+
+        unk = _unk_reference()
+        system, _ = self._design(codebook_reference="unk")
+        ref = np.asarray(system["atom_array"].ref_pos)
+        for token in self._designed_tokens(system):
+            rows = ref[token.atom_indices]
+            for index, name in enumerate(codebook.BACKBONE_4):
+                np.testing.assert_allclose(rows[index], unk[name], atol=1e-6)
+            np.testing.assert_array_equal(
+                rows[4:], np.zeros((codebook.N_SLOTS - 4, 3), dtype=ref.dtype))
+
+    def test_the_reference_cannot_tell_a_TRP_from_a_GLY(self):
+        """The leak this whole step exists to close, on the codebook path.
+
+        A GLY has ten parked slots and a TRP none, so any `ref_pos` that
+        varies by slot would encode `n_real` -- and `n_real` is one
+        subtraction away from the identity. Both arms must be flat against
+        it, so both are asserted.
+        """
+        def reference(res_name, **kwargs):
+            system = make_system(
+                [("H", 26, res_name, 1), ("A", 5, "SER", 0)],
+                [{"antibody": ["H"], "antigen": ["A"]}], side=CODEBOOK_SIDE)
+            blank_sample(system, rng(0), ONLY_DESIGN, loop_design_rate=1.0,
+                         mask_full_prob=1.0, identity="codebook", **kwargs)
+            array = system["atom_array"]
+            mask = np.asarray(
+                array.get_annotation("design_mask")).astype(bool)
+            self.assertTrue(mask.any(), f"{res_name}: nothing was designed")
+            return np.asarray(array.ref_pos)[mask]
+
+        for kwargs in ({}, {"codebook_reference": "unk"}):
+            np.testing.assert_allclose(
+                reference("TRP", **kwargs), reference("GLY", **kwargs),
+                atol=1e-6,
+                err_msg=f"{kwargs or 'zero arm'}: ref_pos still encodes "
+                        f"the real atom count")
+
+    def test_the_sequence_path_is_untouched_by_any_of_this(self):
+        plain = codebook_fab()
+        other = codebook_fab()
+        blank_sample(plain, rng(3), ONLY_DESIGN, loop_design_rate=1.0,
+                     mask_full_prob=1.0, identity="sequence")
+        blank_sample(other, rng(3), ONLY_DESIGN, loop_design_rate=1.0,
+                     mask_full_prob=1.0)
+        np.testing.assert_array_equal(
+            np.asarray(plain["atom_array"].atom_name),
+            np.asarray(other["atom_array"].atom_name))

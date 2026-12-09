@@ -46,16 +46,24 @@ flags:
 
   # -- schedule
   max_steps: 1000
-  eval_first: true
+  eval_at: []
   eval_interval: 100
   log_interval: 1
   checkpoint_interval: 200
   warmup_steps: 50
 
+  # UNK already means unresolved, unparseable and ligand-atom, so without
+  # this the model cannot tell "invent something here" from any of them.
+  design_mask_channel.enable: true
+
   # -- what makes this a design run
   design_sequence_head.enable: true
   loss.weight.design_sequence: 1.0
   data.design.enable: true
+  # The Fv trim, on with the table it needs. check_config refuses one
+  # without the other, so these two move together.
+  data.design.crop_to_fv: true
+  data.design.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
   lora.enable: true
   lora.rank: 16
   lora.targets: attention

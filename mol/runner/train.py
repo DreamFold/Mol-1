@@ -89,6 +89,9 @@ def eval_namespace(test_name: str, n_test_sets: int) -> str:
 
 DESIGN_METRIC_NAMESPACE = "design"
 
+#: Keys the model's forward emits for the codebook readout.
+READOUT_PREFIX = "design_readout/"
+
 
 def design_metric_name(key: str) -> Optional[str]:
     """The shortened key for a design metric, or None if `key` is not one.
@@ -97,6 +100,13 @@ def design_metric_name(key: str) -> Optional[str]:
     prefix is redundant once the namespace carries it: `design/recovery`
     rather than `design/design_sequence_loss/recovery`.
     """
+    # The codebook's readout. Its metrics come from the forward's log_dict
+    # rather than from a loss, because a codebook run HAS no sequence loss
+    # -- but they are the same quantities under the same names, so they must
+    # land in the same section or the two mechanisms cannot be compared on
+    # one chart.
+    if key.startswith(READOUT_PREFIX):
+        return key[len(READOUT_PREFIX):]
     if key == "design_sequence_loss":
         return "sequence_loss"
     if key == "weighted_design_sequence_loss":
@@ -689,6 +699,9 @@ class MolTrainer(object):
                         simple_metrics["eval_cropped_label"] = forward_log[
                             "eval_cropped_label"
                         ]
+                    simple_metrics.update(
+                        {k: v for k, v in forward_log.items()
+                         if k.startswith(READOUT_PREFIX)})
                     # Loss forward
                     _, loss_dict, batch = self.get_loss(batch, mode="eval")
                     # lDDT metrics
@@ -757,8 +770,14 @@ class MolTrainer(object):
         )
 
         with enable_amp:
-            batch, _ = self.model_forward(batch, mode="train")
+            # The forward log carries the codebook's recovery readout. It
+            # cannot ride `loss_dict` -- the codebook adds no loss term --
+            # and it must not be dropped, because for a codebook run it is
+            # the ONLY signal that the model is learning sequence at all.
+            batch, forward_log = self.model_forward(batch, mode="train")
             loss, loss_dict, _ = self.get_loss(batch, mode="train")
+        loss_dict.update({k: v for k, v in forward_log.items()
+                          if k.startswith(READOUT_PREFIX)})
 
         if self.configs.dtype in ["bf16", "fp32"]:
             if is_loss_nan_check(loss):
@@ -782,7 +801,7 @@ class MolTrainer(object):
             # The filter runs on the ORIGINAL key: every design sub-metric
             # happens to contain "loss" via its prefix, and renaming first
             # would drop `recovery` and `n_residues` entirely.
-            if "loss" not in key:
+            if "loss" not in key and not key.startswith(READOUT_PREFIX):
                 continue
             short = design_metric_name(key)
             if short is None:
@@ -797,10 +816,13 @@ class MolTrainer(object):
         Main entry point for the MolTrainer.
         Handles the complete training cycle including evaluation, logging, and checkpointing.
         """
-        if self.configs.eval_only or self.configs.eval_first:
+        if self.configs.eval_only:
             self.evaluate()
-            if self.configs.eval_only:
-                return
+            return
+        # `eval_at` is honoured inside the loop, so step 0 is evaluated there
+        # rather than here. One call site means one answer to "which model
+        # was scored": the one that has taken exactly `self.step` steps.
+        eval_at = set(self.configs.eval_at or ())
         use_ema = hasattr(self, "ema_wrapper")
         self.print(f"Using EMA: {use_ema}")
         # One bar over the whole run, on the master rank: it advances once per
@@ -813,6 +835,15 @@ class MolTrainer(object):
 
         while True:
             for batch in self.train_dl:
+                # BEFORE the step, so "eval at step k" scores the model that
+                # has taken k steps -- which is what makes `eval_at: [0]` the
+                # untrained baseline rather than a model that has already
+                # moved once. Gated on the first micro-batch of the step, or
+                # gradient accumulation would re-run the whole eval set once
+                # per micro-batch.
+                if (self.step in eval_at
+                        and self.global_step % self.iters_to_accumulate == 0):
+                    self.evaluate()
                 is_update_step = (self.global_step + 1) % self.iters_to_accumulate == 0
                 is_last_step = (self.step + 1) == self.configs.max_steps
                 step_need_log = (self.step + 1) % self.configs.log_interval == 0

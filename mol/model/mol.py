@@ -29,9 +29,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mol.design import identity as design_identity
+from mol.design import readout as design_readout
 from mol.design.epitope_channel import EpitopeEmbedder, binding_from_features
 from mol.design.mask_channel import DesignMaskEmbedder, mask_from_features
-from mol.design.sequence_head import LOGITS_KEY, SequenceHead
+from mol.design.sequence_head import LOGITS_KEY
 from mol.model import sample_confidence
 from mol.model.generator import (
     InferenceNoiseScheduler,
@@ -212,14 +214,24 @@ class Mol(nn.Module):
         # asserted in tests/test_design_config.py). Enabling it necessarily
         # makes the released checkpoint load non-strict -- check_config
         # refuses the combination that would hide that.
-        design_head_configs = configs.get("design_sequence_head", {})
-        self.design_sequence_head = None
-        if design_head_configs and design_head_configs.get("enable", False):
-            self.design_sequence_head = SequenceHead(
-                c_s=self.c_s,
-                dropout=design_head_configs.get("dropout", 0.0),
-                c_geom=0,  # use_coordinates is refused by check_config
-            )
+        # Built through `mol.design.identity` rather than inline, so which
+        # mechanism carries residue identity is decided in ONE place. The two
+        # differ at four seams -- data, model, loss, readout -- and a flag
+        # tested separately at each is how three agree and the fourth does
+        # not.
+        # `sequence` is the default and builds exactly what this did before.
+        self.design_mechanism = design_identity.get(
+            configs.get("data", {}).get("design", None)
+            if hasattr(configs.get("data", {}), "get") else None)
+        # Attached INTO the diffusion decoder, not held here. The head reads
+        # the denoiser's atom activations, so its cross-entropy backprops
+        # into the diffusion module -- BoltzGen's `predict_res_type`. Kept
+        # under this attribute name as well so `trainable_parameter_summary`
+        # and the two keyword lists (`ema_mutable_param_keywords`, LoRA's
+        # `also_trainable`) still find it by the string they already use.
+        decoder = self.diffusion_module.atom_attention_decoder
+        decoder.design_sequence_head = self.design_mechanism.build_head(
+            configs, c_in=decoder.c_atom)
 
         # For SFT: the design-mask channel. Same contract as the head above --
         # constructed only when enabled, so a stock run's state dict is
@@ -704,11 +716,6 @@ class Mol(nn.Module):
         # unconditionally when the head exists, including for samples that
         # design nothing, because `sequence_loss` folds an empty mask into
         # a clean 0.0 rather than a NaN.
-        if self.design_sequence_head is not None:
-            pred_dict[LOGITS_KEY] = autocasting_disable_decorator(True)(
-                self.design_sequence_head
-            )(s)
-
         keys_to_delete = []
         for key in input_feature_dict.keys():
             if "template_" in key or key in [
@@ -803,6 +810,13 @@ class Mol(nn.Module):
         step_diffusion = time.time()
         time_tracker.update({"diffusion": step_diffusion - step_trunk})
         # Distogram logits: log contact_probs only, to reduce the dimension
+        # The codebook's equivalent of the head call above, and for the same
+        # reason: without it a codebook run has no held-out recovery number
+        # at all. HERE and not beside the head, because it reads
+        # `pred_dict["coordinate"]`, which only exists once sampling has run.
+        log_dict.update(design_readout.maybe_codebook_recovery(
+            self.design_mechanism, pred_dict, input_feature_dict))
+
         pred_dict["contact_probs"] = autocasting_disable_decorator(True)(
             sample_confidence.compute_contact_prob
         )(
@@ -888,6 +902,18 @@ class Mol(nn.Module):
 
         return pred_dict, log_dict, time_tracker
 
+    @property
+    def design_sequence_head(self):
+        """The design head, which is owned by the diffusion decoder.
+
+        A property and not an attribute: assigning the module here too
+        would register it twice and emit every parameter under both
+        `design_sequence_head.*` and
+        `diffusion_module.atom_attention_decoder.design_sequence_head.*`,
+        which a strict load then demands both of.
+        """
+        return self.diffusion_module.atom_attention_decoder.design_sequence_head
+
     def main_train_loop(
         self,
         input_feature_dict: dict[str, Any],
@@ -932,11 +958,6 @@ class Mol(nn.Module):
         # that design nothing: `sequence_loss` turns those into a
         # graph-connected zero, which is what keeps DDP's hooks firing with
         # find_unused_parameters=False.
-        if self.design_sequence_head is not None:
-            pred_dict[LOGITS_KEY] = autocasting_disable_decorator(True)(
-                self.design_sequence_head
-            )(s)
-
         cache = dict()
         if self.enable_diffusion_shared_vars_cache:
             cache["pair_z"] = autocasting_disable_decorator(
@@ -1000,6 +1021,14 @@ class Mol(nn.Module):
             coordinate_mini.detach_()
             pred_dict["coordinate_mini"] = coordinate_mini
 
+            # The codebook emits no logits, so recovery has to be DECODED
+            # from the rollout. Measured here rather than in the loss
+            # because there is no codebook loss term to hang it off -- the
+            # whole mechanism rides the diffusion objective. A sequence-head
+            # run returns {} and is untouched.
+            log_dict.update(design_readout.maybe_codebook_recovery(
+                self.design_mechanism, pred_dict, input_feature_dict))
+
             # Permute ground truth to match mini-rollout prediction
             (
                 label_dict,
@@ -1052,6 +1081,9 @@ class Mol(nn.Module):
         drop_conditioning = (
             random.random() < self.configs.model.condition_embedding_drop_rate
         )
+        # The design head lives inside the denoiser now, so its logits come
+        # back by this side channel -- one set per diffusion sample.
+        diffusion_aux: dict = {}
         _, x_denoised, x_noise_level = autocasting_disable_decorator(
             self.configs.skip_amp.sample_diffusion_training
         )(sample_diffusion_training)(
@@ -1069,7 +1101,10 @@ class Mol(nn.Module):
             diffusion_chunk_size=self.configs.diffusion_chunk_size,
             use_conditioning=not drop_conditioning,
             enable_efficient_fusion=self.enable_efficient_fusion,
+            aux_out=diffusion_aux,
         )
+        if "design_logits" in diffusion_aux:
+            pred_dict[LOGITS_KEY] = diffusion_aux["design_logits"]
         pred_dict.update(
             {
                 "distogram": autocasting_disable_decorator(True)(self.distogram_head)(

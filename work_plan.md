@@ -36,7 +36,7 @@ plan can skip several expensive lessons:
 
 | Where | What it established |
 |---|---|
-| `Mol-1:rilango/sft_bk` | **Geometric codebook: dead.** Hiding residue identity in atom placement cost 28% sequence recovery and made the backbone 5× worse (6.24 Å vs 1.21 Å RMSD). Sequence and structure became one prediction, so the identity objective could be satisfied by a loop 6 Å out of place. |
+| `Mol-1:rilango/sft_bk` | **Geometric codebook: DEAD** (settled 2026-12-09 by the fair test, Task 5d — the decode needs ~0.1 Å and the generator delivers ~1–3 Å. Was downgraded to "not fairly tested" on 2026-12-08, see Task 5b). Measured 28% sequence recovery lost and backbone 5× worse (6.24 Å vs 1.21 Å RMSD) — but the port replaced the native side chain with UNK's six generic atoms, and in BoltzGen's scheme the real side-chain atom count IS the primary identity signal, with the N/O parking only a tiebreak. The variant that was measured had deleted the signal the scheme runs on. |
 | `Mol-1:rilango/mol1_gen` | **Two-stage design works structurally.** 5-atom identity-free designed residue, a separate sequence classifier head, LoRA by forward hooks, ProteinMPNN as a swappable stage 2. 4,132 lines, tested. |
 | `df-boltzgen:rilango/sft_mol-1 — dfnv/mol1gen/` | **Mol-1 generates backbones today with zero training**, by pinning part of the diffusion state (RePaint inpainting). Pinned CA RMSD 0.0000 Å, designed CAs 0.96–3.35 Å off native, 117 tests. |
 | `boltzgen:experimental/rlvr/` | A complete GRPO-over-diffusion RLVR stack — and a 682-line research review whose headline finding is quoted below. |
@@ -530,6 +530,183 @@ design pose as template, or the epitope restrained — plus pose-direct physics
 terms (Rosetta interface energy, ΔSASA and PLIP on the generated pose rather
 than the refolded one). If that clears rho ≈ 0.3 within-group, ReST reopens.
 
+
+
+**Task 0d — Audit of the design-pose result. ✅ DONE (2026-12-08). The 0.2396
+is withdrawn.**
+*Found while building Task 0c: `pose_metrics` has an input-contamination
+exposure, and checking it turned up a larger problem in the label.*
+
+### The contamination, which turned out not to matter
+
+`pose_metrics._load` keeps every heavy amino-acid atom. In the rlvr corpus
+**~4% sit at exactly (0, 0, 0)** — unresolved atoms written rather than
+omitted. Measured over 40 designs: present in **40 of 40**, **100% side-chain**
+(no backbone atom is ever parked, so no residue is lost and no chain breaks
+arise), always on the **binder** side, and — the part that makes them harmful
+— the origin lies **0.4–3.0 Å from a real target atom in every design**. The
+complex is centred near the origin, so a parked binder atom sits inside the
+target and reads as an interface contact.
+
+The effect on the metric *values* is large:
+
+| metric | median change when parked atoms are dropped |
+|---|---|
+| `n_contact_pairs_design` | **−95.7%** |
+| `delta_sasa_design` | −82.3% |
+| `n_contacts_design` | −81.1% |
+| `n_interface_res_binder` | −57.5% |
+| `n_interface_res_target` | −15.0% |
+
+**The effect on the within-target *ranking* is not.** Recomputed over all
+3,300 designs through an identical code path with only `_load` swapped:
+`n_interface_res_target` goes 0.2396 → **0.2404** (+0.0008). Contamination
+that is roughly monotone within a target cancels in a rank correlation.
+Several metrics *improve* once it is removed — `n_contact_pairs_design`
+0.1092 → **0.2428**, `n_contacts_design` 0.1698 → 0.2362, `delta_sasa_design`
+0.2000 → **0.2508**, which is the best cleaned metric. `contact_density_design`
+collapses to **0.0202**, having been an artifact of inflated contact counts.
+
+So the input defect is real and worth fixing, and it is **not** why the number
+was wrong.
+
+### The reason the number was wrong: the label
+
+The run measured against **`TRUTH = "epi_recall"`**. The audit declares
+`LABEL = "epi_jaccard"` (`nbs/verifier_audit.ipynb`), which is the label
+Stage 0's headline 0.053 was measured against. The two are not
+interchangeable, and the difference is not cosmetic:
+
+```
+n_interface_res_target   vs epi_recall    0.2396      <- what was reported
+n_interface_res_target   vs epi_jaccard   0.1144      <- the declared label
+```
+
+**`epi_recall` rewards interface size, and `n_interface_res_target` is an
+interface-size measure.** Measured within target:
+
+| path | ρ |
+|---|---|
+| `n_interface_res_target` ↔ `n_epitope_design` (the design's epitope size) | **+0.8217 ± 0.0161** |
+| `n_epitope_design` ↔ `epi_recall` | **+0.2774 ± 0.0627** |
+| `n_epitope_design` ↔ `epi_jaccard` | +0.1306 ± 0.0648 |
+
+Recall is `|contacted ∩ native| / |native|`, so contacting *more* of the
+target raises it with no requirement to contact the *right* part. Jaccard puts
+the false positives in the denominator and penalises exactly that. A metric
+that is 0.82-correlated with "how big is the interface" therefore scores well
+against recall almost mechanically — the two paths above account for
+essentially all of 0.2396.
+
+**Corrected conclusion.** Design-pose geometry against the declared label is
+**0.1144 raw / 0.1218 cleaned** on `n_interface_res_target`, and **0.1378**
+on the best cleaned metric. That is nearer Stage 0's 0.053 than the 0.30
+gate — the "4.5× Stage 0" claim does not survive. Scoring the design pose
+rather than a refold is still the right move and still helps; it helps about
+half as much as reported, and Stages 3/4 stay closed.
+
+**Rule going forward:** a discrimination number is quoted with its label. The
+harness here reproduces 0.2396 exactly when given `epi_recall`, so nothing was
+miscomputed — the number answered a different question than the one the audit
+asks, and the label was not carried alongside the figure.
+
+**Task 0c — Physics terms on the design pose. ✅ DONE, FAILED (2026-12-08)**
+*Priority 2. The other half of the "cheapest experiment" above: Task 0b
+scored the design pose with geometry alone and reached ρ ≈ 0.24 against a
+0.30 gate. These are the terms the plan named and that number is missing.*
+
+**Built: `protein/structure_processing/rosetta_metrics.py`** —
+`rosetta_interface_metrics(cif, binder_chains, target_chains)` via
+`InterfaceAnalyzerMover`, returning nine terms: `dG_separated`,
+`dG_per_buried_sasa`, `dSASA`, `sc_value`, `hbond_count`,
+`delta_unsat_hbonds`, `packstat`, `nres_interface`, `total_score`. All-None
+on failure, the same contract `pose_metrics` and `interface.epitope` follow,
+so a design that cannot be scored keeps its row and the group indices stay
+aligned.
+
+*`set_pack_separated(True)` is the reason to use the mover rather than a bare
+score difference:* it repacks the separated state, so `dG` is a binding energy
+rather than a strain measurement dominated by whichever side had the worse
+rotamers. Computing it by hand is the classic way to get a quantity that
+correlates with chain length instead of with binding.
+
+**Three defects found while building it, in the order they surfaced:**
+
+1. **Atoms parked at the origin break the pose load.** ~4% of heavy atoms in
+   the rlvr corpus sit at exactly (0, 0, 0) — unresolved atoms written rather
+   than omitted. Rosetta builds a residue frame from three of its atoms, so
+   two coincident ones raise `Cannot create normalized xyzVector from vector
+   of length() zero` and the whole file fails. `_pose_from_cif` drops them,
+   and drops a residue whole once a *backbone* atom is parked, since Rosetta
+   cannot be handed a partial residue.
+2. **`InterfaceAnalyzerMover("BC_A")` no longer exists** in Rosetta 2026.29.
+   The surviving overload takes a `DockingPartners`, built by the static
+   `DockingPartners.docking_partners_from_string`.
+3. **`get_all_data()` does not expose `dG_separated` / `dSASA_int` /
+   `nres_int`.** The real names are `dG`, `dSASA`, `interface_nres`, and they
+   are `vector1<Real>` of length 3 — `[both sides, side 1, side 2]` — so the
+   total is element **1**, not the vector. Reading the vector as a float
+   silently yields `None`, which is how the scorer returned an all-None row
+   while looking like it had merely failed to load the file.
+
+Each of the three, alone, produces all-None. Two were masked by this module's
+own `except: return _empty()` — the same swallow-the-exception anti-pattern
+that hid the invalid-permutation bug in `chain_permutation.run`. **A contract
+that converts every failure into a well-formed empty row needs a debug path
+that does not**, and that is a lesson for `pose_metrics` too.
+
+**Read `dG` as clash-weighted, not as binding energy.** These are raw
+generated poses with no relaxation. Measured on one: `fa_rep` **+3410**
+against `fa_atr` −3228, giving `dG_separated` **+1318** where a real interface
+is tens of REU negative. `pack_input=True` repacks side chains and brings it
+to **+567** — better, and still positive, because the backbone itself clashes.
+A coordinate-constrained `FastRelax` at one repeat exceeds **two minutes** per
+pose on this box, i.e. ~20 h for 3,300 designs against ~1 h unrelaxed, so it
+is not affordable for a priority-2 diagnostic. The geometric terms
+(`sc_value`, `dSASA`, `packstat`) are far less clash-sensitive and are the
+ones to trust first. Ranking may survive regardless — a clashing design *is* a
+bad design, and ranking is the only property a group-relative verifier needs.
+
+### Result: the gate is not cleared, and not nearly
+
+All 3,300 designs scored, 33 targets, 31 evaluable groups. Within-target
+Spearman, primary label `epi_jaccard`:
+
+| term | vs `epi_jaccard` | vs `epi_recall` |
+|---|---|---|
+| `delta_unsat_hbonds` | **+0.1274 ± 0.0591** | +0.1986 ± 0.0557 |
+| `nres_interface` | +0.1074 ± 0.0691 | +0.2069 ± 0.0677 |
+| `dSASA` | +0.1016 ± 0.0696 | +0.1977 ± 0.0700 |
+| `dG_separated` | +0.0835 ± 0.0362 | +0.1073 ± 0.0369 |
+| `hbond_count` | +0.0824 ± 0.0521 | +0.1075 ± 0.0519 |
+| `dG_per_buried_sasa` | +0.0649 ± 0.0332 | +0.0759 ± 0.0342 |
+| `total_score` | +0.0471 ± 0.0357 | +0.0552 ± 0.0325 |
+| `packstat` | +0.0216 ± 0.0265 | +0.0239 ± 0.0253 |
+| `sc_value` | +0.0186 ± 0.0296 | +0.0240 ± 0.0310 |
+
+**Nothing reaches 0.30, against either label.** Best is 0.127, which is below
+the 0.138 the cheap geometric scorer already gives (`delta_sasa_design`,
+cleaned) — so the physics half adds nothing on top of geometry.
+
+**And the prediction in this task's own caveat was wrong.** I expected the
+geometric terms (`sc_value`, `packstat`) to be the trustworthy ones because
+they are least clash-sensitive. They are the **worst two**, at +0.019 and
++0.022 — indistinguishable from zero. The terms that score best are
+`nres_interface`, `dSASA` and `delta_unsat_hbonds`, all of which scale with
+interface SIZE — the same confound Task 0d identified behind the withdrawn
+0.2396. The pattern is consistent across the whole stack: what little signal
+exists is a size effect, not a placement one.
+
+**Consequence.** Priority 2 is answered and it is a negative. Pose-direct
+physics was the cheapest remaining shot at reopening Stages 3/4, and it
+misses by more than a factor of two. Stages 3/4 stay closed. PLIP is not
+worth installing on this evidence — it measures the same interface contacts
+`delta_unsat_hbonds` and `hbond_count` already cover, both of which are here.
+
+*Unrelaxed caveat stands and does not rescue it: a constrained `FastRelax`
+is ~20 h for the corpus against ~2 h unrelaxed, and the terms least affected
+by clash are precisely the ones that scored zero.*
+
 ---
 
 ## Stage 1 — SFT
@@ -673,7 +850,7 @@ does not fix an absent discriminator.
 | priority | task | why it moved |
 |---|---|---|
 | ~~**1**~~ | ~~**Task 8a + 8** — design-mask and epitope channels~~ | **✅ BOTH DONE 2026-12-07.** 898 + 1,347 = 2,245 parameters, both zero-init and additive, both bit-exact no-ops when disabled. Neither is trained yet. |
-| ~~**2**~~ | ~~The 50 GPU-h verifier experiment~~ | **RUN 2026-12-07, and it cost 5 CPU-minutes rather than 50 GPU-h** — scoring the design pose needs no refold. Best within-target ρ **0.2396 ± 0.0601** on `n_interface_res_target`, against the 0.30 gate. 4.5× Stage 0's 0.053, and the same-quantity ΔSASA comparison went 0.0789 → 0.2000, which confirms the diagnosis (the refolder was scoring a different molecule). **Does not clear the gate**, so Stages 3/4 stay closed. Pyrosetta interface energy and PLIP on the design pose are still unrun and are the cheapest remaining shot at the gate. |
+| ~~**2**~~ | ~~The 50 GPU-h verifier experiment~~ | **RUN 2026-12-07, and it cost 5 CPU-minutes rather than 50 GPU-h** — scoring the design pose needs no refold. Reported then as ρ **0.2396 ± 0.0601** on `n_interface_res_target`. **That figure is withdrawn — see Task 0d.** It was measured against `epi_recall`, not the `epi_jaccard` the audit declares, and `n_interface_res_target` correlates with epitope *size* at ρ 0.82 while `epi_recall` rewards size at ρ 0.28 — so it is mostly a size confound. Against `epi_jaccard` the same metric gives **0.1144**. Stages 3/4 stay closed either way. |
 | **1 (now)** | **Train the channels** — Stage 1c Task 12, the full run with both channels on | Everything the ordering was waiting for is in place. Zero-init means "wired in" and "helps" are still separate claims, and only a run settles the second. |
 | **2 (now)** | **Pyrosetta + PLIP on the design pose** | ~0.24 is one standard deviation short with the cheap half of the toolkit. Physics terms are what the plan specified and they are absent from that number. CPU-only, hours not days. |
 | 3 | Stage 1e sampler fixes, then Stage 1d outer loop | Zero training; gets indels. Gated on confirming `centre_only=True` does not degrade unconditional folding. |
@@ -1099,6 +1276,340 @@ with `design_sequence`, **not** multiplied by `alpha_diffusion`.
 *Grades designed positions only.* Framework identity is an input; scoring the
 model for echoing it would reward copying and dilute the gradient by an order
 of magnitude.
+
+
+**Task 5b — The geometric-codebook verdict is downgraded from "dead" to "not
+fairly tested". 📋 RE-OPENED (2026-12-08)**
+*Rajesh challenged the `rilango/sft_bk` result. Verified against both
+codebases; he is right about the conclusion, for a different reason than the
+one he gave.*
+
+### What was checked, and what the code says
+
+| claim | verdict |
+|---|---|
+| BoltzGen fixes designed residues at 14 atoms and decodes type from the codebook | **TRUE** (`featurizer.py:1049-1051`, gated on `design_mask`) |
+| BoltzGen is fixed-length generally | **FALSE** — `atom_num = token["atom_num"]` for every non-designed token. The 14 is design-only. |
+| Mol-1 is variable-length per residue type | **TRUE** in general (CCD-driven), but the current design path already truncates blanked residues to a uniform 4 (`blank.py:91`, `N CA C O`). |
+| "the diffusion modules are very different" | **NOT SUPPORTED.** Both are flat per-atom: BoltzGen `Float['b m 3']` (`diffusion.py:165`), Mol-1 `[..., N_atom, 3]`. Neither module has a per-token atom axis. The 14 is a *featurizer* convention — the decoder's `.view(-1, 14, 3)` works only because featurization guaranteed that stride. So `sft_bk` picked the same integration point BoltzGen uses. |
+
+### The real difference, and why it is fatal
+
+**BoltzGen's 14 slots are the TRUE residue's real atoms plus parked fakes.**
+`real_atoms = structure.atoms[atom_idx : atom_idx + atom_num]` then
+`fake_atoms = possible_fake_atoms[token["atom_num"] : atom_num]`
+(`featurizer.py:1087-1090`).
+
+**`sft_bk`'s 14 slots are UNK's six generic atoms (`N CA C O CB CG`) plus
+eight virtual slots** carrying their own element token `UNK_ELEM_119`
+(`design_residue.py:BASE_ATOMS`, `VIRTUAL_ATOM_NAMES`). Its masker docstring
+states the divergence and frames it as a simplification: *"BoltzGen's
+`BoltzMasker` blanks 15 feature keys and copies 50 more through an allow-list,
+because there a designed residue is still represented as its native residue
+right up until the mask is applied. Here the representation does that work
+instead."*
+
+That one substitution destroys the signal the scheme runs on. Because
+`real + nN + nO = 14`, the decoder's count of slots **far** from the backbone
+*is the real side-chain atom count*. Identity therefore decomposes as
+**side-chain size first, N/O parking only as a tiebreak within a size class**:
+
+```
+side chain  0:  GLY(0,10)                                    <- unique
+side chain  2:  SER(8,0)   CYS(0,8)                           min L1 = 16
+side chain  4:  MET(6,0) LEU(4,2) ASP(2,4) ASN(1,5) ILE(0,6)  min L1 =  2
+side chain  6:  HIS(0,4)                                      <- unique
+side chain  8:  TYR(0,2)                                      <- unique
+side chain 10:  TRP(0,0)                                      <- unique
+```
+
+Four of the ten size classes are unique outright — no parking decision at all.
+Within a class, `nN + nO = 14 - real` is a known total, so only the balance is
+free, and the minimum L1 distance is 2-18 rather than 1. **The global
+minimum-distance-1 pairs (GLY↔ALA, ALA↔CYS) sit ACROSS size classes, which
+requires misplacing a real side-chain atom onto the backbone — a ~1.5 A error,
+not a 0.5 A one.** An earlier note here called the code "zero error
+correction"; that is true of `sft_bk`'s variant and false of BoltzGen's.
+
+So BoltzGen's scheme rides on what a folding checkpoint is already excellent
+at — placing real side-chain atoms — and asks the diffusion module for only a
+small residual decision. `sft_bk` removed the side chain entirely, which puts
+**the whole identity burden on the N/O parking** with no chemical grounding.
+That is exactly the measured collapse: 87.9% of surplus-slot label mass on O,
+and on xid 284 **77.6% of should-be-N slots inside O's capture zone, 0.0% the
+other way** (`design_decode_loss.py`).
+
+### Consequence
+
+The 28% recovery loss and 5x backbone regression are **not evidence against
+BoltzGen's codebook**. They are evidence against a variant that deleted its
+primary signal. The approach is untested on Mol-1.
+
+**What a fair test needs** — and this is the work `sft_bk` avoided:
+
+1. Keep the **native side chain** in the designed residue's target, pad to 14
+   with fakes parked on that residue's own backbone N/O.
+2. Build the Mol-1 equivalent of `BoltzMasker` — blank the per-atom reference
+   features (`ref_pos`, `ref_element`, `ref_charge`, `ref_atom_name_chars`)
+   for designed tokens, copying the rest through an allow-list. This is the
+   real cost and the reason `sft_bk` substituted UNK instead.
+3. Confirm the atom budget: 14 vs today's 4 is ~2.8x the atoms on designed
+   tokens, against a 512-token crop.
+
+Until step 2 exists the comparison cannot be run, so **no decision to switch
+should be taken on the `sft_bk` numbers either way.**
+
+---
+
+**Task 5d — The fair test was run. The codebook is dead, this time on its own
+terms. ❌ CLOSED (2026-12-09)**
+
+*Task 5b re-opened the verdict because `sft_bk` had deleted the side chain,
+which is the codebook's primary signal. All three conditions it set for a
+fair test were then built (`mol/design/codebook.py`, `mask_reference`, the
+14-slot gather), and the test was run as xid 400, 401, 403 and 404. It
+fails, and the reason is specific rather than a general "it did not learn".*
+
+### The metric was verified first, because a zero is uninformative otherwise
+
+Before reading any run, `codebook_recovery` was checked end to end through
+the real pipeline -- dataset -> blanker -> crop -> featuriser -- on the eight
+`design_overfit` structures, by feeding it the LABEL coordinates:
+
+```
+recovery = 1.000   undecodable = 0.000   parked_on_ca = parked_on_c = 0.000
+parked_on_{n,o} == target_on_{n,o} exactly, all 8 structures
+```
+
+The label is sound too: `coordinate_mask` is 1.0 on the parked slots (they
+ARE in the diffusion target) and each sits at **0.000000 A** from its
+backbone atom. `fake_atom_mask` reaches the feature dict (312 of 756 design
+atoms). So the zero recovery in training is the model, not the instrument.
+
+### Finding 1 -- the decode needs ~0.1 A, the generator delivers ~1-3 A
+
+Jittering the label with isotropic Gaussian noise and re-decoding:
+
+| sigma (A) | 0.05 | 0.10 | 0.15 | 0.20 | 0.30 | 0.50 |
+|---|---|---|---|---|---|---|
+| recovery | 1.000 | 0.969 | 0.476 | 0.172 | 0.025 | 0.015 |
+
+Recovery dies between **0.10 and 0.15 A**. The arithmetic is forced: a
+parked slot must stay within `DECODE_THRESHOLD` 0.5 A of a backbone atom,
+noise moves BOTH, so the relative 3-D displacement is ~2.45*sigma -- and
+recovery needs all ~10 surplus slots right at once. Mol-1's measured
+designed-region accuracy is **0.96-3.35 A** (`dfnv/mol1gen`), six to twenty
+times outside the envelope. No amount of training closes that; it is a
+property of the encoding against this generator's precision.
+
+### Finding 2 -- `fake_atom_weight` above 1.0 is provably counterproductive
+
+The model cannot tell a parked slot from a real one -- `n_real` is exactly
+the hidden variable the codebook encodes -- so a "park slot k" policy
+applies to both. For a slot with fake-probability `p` and weight `w`:
+
+```
+park iff  (1 - p) * d**2  <  p * w * d**2   <=>   p > 1 / (1 + w)
+```
+
+`w=1` parks only slots with `p > 0.5`; `w=4` parks anything above `p > 0.2`,
+and the mean fake rate over slots 4..13 is `5.8/10 = 0.58`. So `w=4`
+predicts all ten slots park. Measured over 300 steps on xid 403/404:
+
+| steps | on_N | tgt_N | on_CA | on_C | on_O | TOTAL | undecodable | recovery |
+|---|---|---|---|---|---|---|---|---|
+| 0-15 | 0.11 | 2.60 | 0.57 | 1.01 | 4.85 | 6.54 | 0.576 | 0.011 |
+| 153-168 | 2.67 | 2.77 | 1.68 | 1.22 | 3.97 | 9.54 | 0.930 | 0.000 |
+| 276-297 | 2.88 | 2.47 | 2.25 | 1.90 | 2.94 | **9.97** | **1.000** | 0.000 |
+
+Total parked goes 6.5 -> 9.97 of 10 against a true 5.8-6.4. The N/O
+marginals converge to target -- the model DOES learn the split -- but the
+real side chain collapses onto CA and C, so `undecodable` pins at exactly
+1.000. `fake_atom_weight` is therefore locked at 1.0, with this arithmetic
+recorded at `mol/config/base.py`. The two failure modes sit on opposite
+sides of the knob: `w=1` gets the parked COUNT right and the N/O split
+wrong; `w=4` gets the split right and the count wrong. There is no value
+that gets both.
+
+### Finding 3 -- `codebook_reference` makes no measurable difference
+
+Added as `data.design.codebook_reference`, after confirming BoltzGen zeroes
+`ref_pos` for every designed atom including the backbone
+(`masker.py:222-255`). Arms `zero` (BoltzGen) and `unk` (UNK's N/CA/C/O on
+slots 0-3) were run as xid 403 vs 404, same data, same seed, one variable:
+
+```
+late window      403 zero   404 unk
+parked_on_n         1.072     1.081
+undecodable         0.830     0.795
+mse_loss           0.0929    0.0973
+```
+
+Indistinguishable on every metric. The out-of-distribution concern that
+motivated keeping a second arm -- BoltzGen trains from scratch, Mol-1
+post-trains a checkpoint that has never seen an all-zero conformer -- is
+**not supported**. `zero` stays the default; the knob stays as the record of
+a settled question.
+
+### A metric weakness found on the way, and fixed
+
+`undecodable` is **non-monotonic in coordinate error**. TRP's codeword is
+`(0, 0)` -- "nothing parked" -- so a prediction that simply fails to park
+decodes as TRP rather than as undecodable. In the noise sweep it runs
+0.00 -> 0.50 (sigma 0.3) -> 0.07 (sigma 1.5). A FALLING `undecodable` is not
+progress, and the residual recovery it leaves is TRP's base rate. It cannot
+be decoded away without disagreeing with `codebook.decode_residue`, so it is
+exposed instead: `decoded_trp` and `target_trp` are now emitted beside it,
+and `decoded_trp >> target_trp` is the collapse signature.
+
+### Verdict
+
+Task 5b was right that `sft_bk` had not tested BoltzGen's scheme. The scheme
+has now been tested, with the side chain kept, the reference masked, and the
+parked slots in the loss. It fails for a reason `sft_bk` could not have
+shown: **the decode tolerance is roughly an order of magnitude tighter than
+the generator's accuracy on designed regions.** That is not a training
+budget problem and not a hyperparameter problem.
+
+Moving the compute to the sequence head, which grades the letter and the
+place in separate currencies and has no precision threshold at all.
+
+Cost of the whole test: 4 runs, ~9 GPU-h on spot L4.
+
+
+
+
+**Task 5c — The identity mechanism becomes pluggable. ✅ DONE
+(2026-12-08)** — readout still outstanding; see the end of this task.
+*Asked for after Task 5b re-opened the codebook: make the sequence head and
+the geometric codebook two interchangeable components behind one flag.*
+
+### The flag
+
+`data.design.identity`, one of `sequence` (default, today's behaviour) or
+`codebook`. Absent config resolves to `sequence`, so every existing spec runs
+unchanged.
+
+### Why one object and not an `if` at each call site
+
+The two mechanisms differ at **four** seams — the data layer, the model, the
+loss and the readout. A flag tested separately at each is how three of them
+end up agreeing and the fourth does not, and that failure is silent: the run
+trains, the curve looks fine, and only the recovery metric is quietly
+measuring nothing. `mol/design/identity.py` defines one `IdentityMechanism`
+protocol covering all four, with a registry keyed by the flag value.
+
+Named for WHAT VARIES, not for the pattern. `DesignStrategy` was the first
+name and was wrong twice over: `design` is the whole package's namespace, so
+it reads as the overall approach rather than this one axis; and `Strategy`
+names the GoF pattern while every other type here is a domain noun
+(`SequenceHead`, `GatherPlan`, `TaskSchedule`). `IdentityMechanism` matches
+the flag that selects it, `data.design.identity`. `IdentityDecoder` was
+considered and rejected: decoding is one of the four seams and the
+`sequence` arm cannot do it at all, so it would name the exception rather
+than the rule. That name is reserved for the readout.
+
+`check_config` validates the name **before** its all-off early return. With
+every head and channel off, a typo'd identity leaves `codebook` False, the
+early return swallows it, and the run trains the default while its recorded
+config says otherwise. A test caught exactly that ordering bug.
+
+### Built so far
+
+| file | contents |
+|---|---|
+| `mol/design/codebook.py` (new) | the table as `(on N, on O)` per residue, `placements`, positional `slot_names`, `gather_indices` (encode), `decode_counts` / `decode_residue`, `validate_against_ccd` |
+| `mol/design/identity.py` (new) | `IdentityMechanism` protocol, `SequenceHeadMechanism`, `CodebookMechanism`, registry, `get` |
+| `mol/config/data.py` | `"identity": "sequence"` in the `design` block |
+| `mol/design/__init__.py` | four new guards — unknown name, codebook+head, codebook+`design_sequence` weight, codebook without blanking, plus the CCD consistency check |
+| `mol/model/mol.py` | the head is built through the mechanism, argument-for-argument identical to the inline construction it replaced |
+
+**Measured:** all 20 standard residues round-trip encode → decode on real CCD
+geometry, and `validate_against_ccd()` is clean — every codeword's implied
+heavy-atom count matches Mol-1's own CCD exactly. (Only `UNK` differs from
+BoltzGen's table: Mol-1's UNK has six heavy atoms, not five, so it is
+deliberately given no codeword and serves as the decode failure value.)
+
+### Two decisions worth recording
+
+**The surplus slots are built by index repetition.** `gather_indices` returns
+an index array with the residue's own `N` or `O` position repeated, and
+fancy-indexing an `AtomArray` with it duplicates whole rows. Every annotation
+comes along and the parked slot's coordinate *is* the backbone atom's
+coordinate, with no arithmetic to get wrong.
+
+**Slot names are positional, never atom identity.** `DS00 .. DS13` for every
+designed residue whatever it is. Identical reference features across the 14
+slots would make them permutation-symmetric and the target assignment
+arbitrary; names that carried the real atom identity would leak the answer.
+Positional naming is the only option that is both distinguishable and
+type-independent, and it is what BoltzGen does with `masked_ref_atom_name_chars`
+(`convert_atom_name(mask_element + str(i))`, `featurizer.py:1337`).
+
+### The error mode, pinned by a test rather than discovered later
+
+Unparking one of GLY's ten slots gives `(0, 9)`, which is **ALA** — the
+decoder reads one more side-chain atom. The codebook fails *quietly*, into
+the neighbouring residue, never into an error. It takes a ~1.5 A displacement
+rather than a 0.5 A wobble, because within a size class the minimum L1
+distance is 2-18, but when it happens there is no signal that it did.
+
+### The data path — built and verified (2026-12-08)
+
+`blank.py` now branches on `identity`. Under `codebook` the side chain
+**stays** (only `OXT` goes), `codebook.build_gather` plans the expansion to
+14 slots, `codebook.apply_gather` performs it and `codebook.mask_reference`
+makes every designed residue's input identical across residue types —
+positional names, carbon everywhere, one reference geometry.
+
+**Measured, on 14 real prepared bioassemblies, 727 designed residues:**
+
+| check | result |
+|---|---|
+| designed residues with exactly 14 atoms | **727 / 727** |
+| slots named `DS00..DS13` by position | 727 / 727 |
+| input `cano_seq_resname` is `UNK` | 727 / 727 |
+| target coordinates decode back to the native residue | **727 / 727 (100%)** |
+| residues left intact because they could not be encoded | 0 |
+
+And through the real dataloader and featuriser on `design_demo`, 12 batches,
+seed 42: identical token counts and identical design-token counts to the
+sequence path (130), with **45,167 atoms against 43,867** — exactly +10 per
+designed token, which is the 4 → 14 expansion and nothing else. That settles
+the budget question below: the cost is +10 atoms per designed token, not
+3.5× the crop.
+
+### Three bugs the end-to-end check found, each silent
+
+None of them would have failed a run. All three are now regression tests.
+
+1. **`build_gather` read the renamed residue.** The blanker writes `UNK` into
+   `cano_seq_resname` *before* the gather — that rename is what hides the
+   answer — so every designed residue raised `KeyError`, took the
+   "cannot be encoded" branch and was **left intact**. The run still produced
+   design-masked tokens; they simply had their native atom count and no
+   slots. The first verification pass scored 16/16 "correct" and every one of
+   those 16 was a TRP, whose 14 native atoms decode to TRP tautologically.
+   Fixed by passing the native names explicitly (`res_names=`).
+2. **Biotite refuses a duplicated index.** `BondList.__getitem__` raises
+   `NotImplementedError` on a repeated index, which is exactly what a parked
+   slot is — so the "fancy-indexing duplicates rows" mechanism does not work
+   on an array that has bonds. `apply_gather` now rebuilds the bond list,
+   mapping each bond to the FIRST output position of its atoms, so real atoms
+   keep their bonds and parked slots bond to nothing. Dropping bonds was not
+   an option: `featurizer.py:507` reads them.
+3. **`keep` no longer sizes the output.** The gather both drops and
+   duplicates rows, so the epitope marks — still indexed with `keep` — came
+   out 4,977 long against 5,313 atoms. One `output_index` now names the
+   source of each output atom for every annotation written after the gather.
+
+### Not yet built
+
+**The readout.** Decode designed tokens and report recovery, so the two
+strategies are comparable on one number. This matters more here than on the
+sequence path: the codebook run has **no sequence loss at all**, so there is
+no `ln(20) = 2.9957` canary and nothing in the loss curve distinguishes
+"designing well" from "designing nothing". Build it before the full run.
 
 **Task 6 — Train a small patch, not the whole model (LoRA). ✅ DONE**
 *Plain:* correction matrices on the attention layers — ~5M trainable weights
@@ -1868,6 +2379,88 @@ them anyway: `z` is `[N_tok, N_tok, 448]` and relative position encoding is
 built from five per-residue counters (`asym_id`, `residue_index`,
 `entity_id`, `sym_id`, `token_index`, `embedders.py:126-132`) — an insertion
 would resize a square tensor between layers.
+
+
+**Task 14a — What the relative position encoder tells the model about a
+designed loop. ✅ MEASURED (2026-12-08)**
+*Closes the plan's open item "for Mol-1 this flags relative positional-encoding
+bookkeeping as a distinct must-implement step". Measured, not argued:
+`/mnt/user_storage/scratch/relpos/study.py`, 66 design samples drawn through
+the real dataloader, 351 designed loops.*
+
+### The mechanism, read off BoltzGen rather than inferred
+
+BoltzGen runs Algorithm 3 on **`feature_res_idx` / `feature_asym_id`**, which
+are separate token fields from `res_idx` / `asym_id`
+(`data/tokenize/tokenizer.py:56`, `data/feature/featurizer.py:712`). Only the
+first pair reaches `RelativePositionEncoder`
+(`model/modules/encoders.py:53-57`) — and note the asymmetry, since
+`token_index`, `entity_id` and `sym_id` are read unprefixed.
+
+`resect_and_reindex` (`data/select/protein.py:622`) rewrites them. It splits
+the token array at chain breaks **and at design-mask breaks**, then for each
+resulting segment `i`:
+
+```python
+tokens["feature_asym_id"][s:e] = i          # each segment its OWN chain
+tokens["feature_res_idx"][s:e] = np.arange(e - s)   # renumbered from 0
+```
+
+Because `b_same_chain` is computed from `feature_asym_id`, every pair spanning
+a designed region collapses to the different-chain sentinel. The sequence
+separation across the design is **deliberately hidden**.
+
+**It is called by exactly two selectors — `select_motif_binder` and
+`select_scaffold_binder`. `select_antibody_loops` does NOT call it**
+(`protein.py:810-839`; it only sets `design_mask`). So BoltzGen's own antibody
+mode keeps native numbering, which is exactly what Mol-1 does today. Mol-1 is
+not behind here; the two agree.
+
+That is coherent rather than an oversight: in CDR redesign the loop length is
+*given*, and in de novo binder design it is being *invented*.
+
+### What it is worth, measured
+
+| | native (Mol-1 = BoltzGen antibody) | reindexed (BoltzGen binder) |
+|---|---|---|
+| designed loop length readable from the pair map | **351 of 351 (100%)** | **0 of 351 (0%)** |
+| anchor offset *equals* loop length + 1 | **350 of 351** | — |
+| pair entries sent to the different-chain sentinel | 64.3% | 78.5% |
+
+The one exception is offset 15 against a 13-token loop — still a tight bound,
+consistent with a numbering gap or an undesigned residue inside the span.
+
+So under native numbering the encoder does not merely hint at the loop length,
+it **states it exactly**. For fixed-length redesign that is correct and
+harmless: the length is an input, not something the model should invent. For
+variable-length work it is a leak, and worse, it is *wrong* the moment a
+different length is imposed at inference than the numbering implies.
+
+### What reindexing costs, so the trade is explicit
+
+| pairs | share of INFORMATIVE such pairs destroyed |
+|---|---|
+| context ↔ context (neither token designed) | **9.0%** |
+| designed ↔ context | **100%** |
+
+15.5% of all pair entries change bucket. The 9% is the real but modest price
+paid by framework and antigen context. **The 100% is the trade itself:** a
+designed residue loses every sequence-offset cue to the framework it must
+graft onto, and must rely on the anchor *coordinates* — which are given — and
+on its position within the loop. That is precisely what has to be surrendered
+to make length a free variable, and it is not free.
+
+### Consequence for the ladder
+
+- **Stage 1 (fixed-length CDR redesign) changes nothing.** Native numbering is
+  right, BoltzGen agrees, and no leak exists because the length is supplied.
+- **Task 14/15 (variable length) must implement the reindex**, or the outer
+  length loop will hand the model a numbering that contradicts the length it
+  was asked to build — the failure `reset_res_index` exists to prevent, and
+  the reason it appears in 100% of BoltzGen's 21 antibody scaffold specs.
+- The verification for Task 14 should assert the measurement above directly:
+  with reindexing on, loop length must be unreadable from the pair map
+  (0 of N), and context-pair loss should sit near 9%.
 
 **Task 14 — the outer loop.** Five steps, all in the data pipeline:
 

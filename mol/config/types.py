@@ -36,13 +36,31 @@ class RequiredValue(object):
 
 
 class ListValue(object):
+    """A list-valued config entry, carrying the element type for the parser.
+
+    `dtype` is inferred from the first element when there is one. An EMPTY
+    default needs it stated -- ``ListValue([], dtype=int)`` -- because there
+    is nothing to infer from, and the alternative (``ListValue(None, ...)``)
+    defaults the entry to None, which `_merge_configs` then refuses as "not
+    allowed to be none" unless the override is always supplied. An empty list
+    is a legitimate default: "evaluate at no particular step" is a state a run
+    is allowed to be in.
+    """
+
     def __init__(self, value, dtype=None):
-        if value is not None:
-            self.value = value
-            self.dtype = type(value[0])
-        else:
+        if value is None:
             self.value = None
             self.dtype = dtype
+            return
+        if dtype is None:
+            if not value:
+                raise ValueError(
+                    "ListValue([]) cannot infer its element type; pass "
+                    "dtype=, e.g. ListValue([], dtype=int)"
+                )
+            dtype = type(value[0])
+        self.value = value
+        self.dtype = dtype
 
 
 def get_bool_value(bool_str: str):

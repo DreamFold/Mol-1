@@ -83,34 +83,44 @@ IGNORE_INDEX = -100
 
 
 class SequenceHead(nn.Module):
-    """``[..., N_token, c_s]`` (+ optional geometry) -> ``[..., N_token, 20]``.
+    """``[..., N_token, c_in]`` -> ``[..., N_token, 20]``.
 
-    WITH OR WITHOUT COORDINATES
-    ---------------------------
-    ``c_geom = 0`` reads only the trunk representation ``s``. ``s`` is computed
-    before diffusion runs, so the answer depends on the design problem but not
-    on which structure was sampled from it: ten different backbones from one
-    input give ten identical sequences.
+    WHERE IT SITS, AND WHY THAT CHANGED
+    -----------------------------------
+    It reads the diffusion decoder's atom activations, pooled to tokens --
+    the same ``q`` that produces the position update, one step before
+    ``linear_no_bias_out``. So ``c_in`` is the decoder's ``c_atom`` (128),
+    not ``c_s`` (384), and the prediction is PER DIFFUSION SAMPLE: the
+    denoiser runs ``diffusion_batch_size`` samples at independent noise
+    levels and each gets its own logits. That is what a design campaign
+    wants, since diversity comes from sampling many backbones and each
+    one's sequence should fit its own.
 
-    ``c_geom > 0`` additionally reads invariant features of the generated
-    backbone, making the prediction per-sample -- which is what a design
-    campaign wants, since diversity comes from sampling many scaffolds and
-    each one's sequence should fit its own backbone. The feature extractor for
-    that is NOT yet ported; ``configs.design_sequence_head.use_coordinates``
-    is refused by :func:`mol.design.check_config` until it is.
+    Until 2026-12-08 it read the trunk ``s`` instead. ``s`` is computed
+    before diffusion runs, so ten different backbones from one input gave
+    ten identical sequences -- and, more importantly, the cross-entropy had
+    no gradient path into the diffusion module at all. Mirroring BoltzGen's
+    ``predict_res_type`` (`encoders.py:724`) gives it one.
 
-    Any such geometry must come from ``coordinate_mini``, which Mol-1 has
-    already detached (``mol/model/mol.py:864``). That is deliberate and
-    load-bearing: the sequence loss can shape the trunk through ``s``, but has
-    NO gradient path into the diffusion module through the coordinates. The
-    head can learn to read geometry; it cannot deform geometry to make its own
-    job easier. That is precisely the failure measured in xid 294.
+    THE TRADE THIS MAKES
+    --------------------
+    The old arrangement was deliberate: identity could not move atoms to
+    make naming easier. That separation now goes, so the
+    ``design_sequence = 0`` control run is the instrument that says whether
+    the coupling helped or repeated xid 294. Note this is NOT the codebook's
+    bargain -- identity is still a separate head with its own objective,
+    rather than being the atom placement itself.
 
-    Deliberately shallow. The trunk representation is already the product of
-    the whole network; the job here is to read a residue identity out of it,
-    not to do more reasoning. A deeper head would also be more parameters to
-    train from scratch on top of a LoRA-adapted backbone, which is the
-    opposite of what a small design dataset wants.
+    ``configs.design_sequence_head.use_coordinates`` remains refused by
+    :func:`mol.design.check_config`: hand-crafted invariant geometry
+    features are a different, still-unported idea from reading the
+    denoiser's learned activations.
+
+    Deliberately shallow. The representation it reads is already the product
+    of the whole network; the job here is to read a residue identity out of
+    it, not to do more reasoning. A deeper head would also be more
+    parameters to train from scratch on top of a LoRA-adapted backbone,
+    which is the opposite of what a small design dataset wants.
 
     The final linear is zero-initialised, so at step 0 every residue gets a
     uniform distribution and the loss is exactly ``ln(20) = 2.9957``. That
@@ -119,54 +129,26 @@ class SequenceHead(nn.Module):
     it means the head is frozen. Both are worth seeing at a glance.
     """
 
-    def __init__(self, c_s: int, n_classes: int = N_CLASSES,
-                 dropout: float = 0.0, c_geom: int = 0) -> None:
+    def __init__(self, c_in: int, n_classes: int = N_CLASSES,
+                 dropout: float = 0.0) -> None:
         super().__init__()
         self.n_classes = n_classes
-        self.c_geom = c_geom
-        self.norm = nn.LayerNorm(c_s)
+        self.c_in = c_in
+        self.norm = nn.LayerNorm(c_in)
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
-        if c_geom:
-            # Geometry features are raw numbers on quite different scales
-            # (reciprocal distances, unit-vector components, neighbour
-            # counts), so they get their own norm before meeting `s` rather
-            # than being concatenated raw into a LayerNorm sized for `s`.
-            self.geom_norm = nn.LayerNorm(c_geom)
-        else:
-            self.geom_norm = None
-        self.linear = nn.Linear(c_s + c_geom, n_classes)
+        self.linear = nn.Linear(c_in, n_classes)
         nn.init.zeros_(self.linear.weight)
         nn.init.zeros_(self.linear.bias)
 
-    def forward(self, s: torch.Tensor,
-                geom: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """``geom`` is ``[..., N_token, c_geom]``; required iff ``c_geom > 0``.
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """``x`` is ``[..., N_token, c_in]``; returns ``[..., N_token, 20]``.
 
-        ``s`` may carry fewer leading dims than ``geom`` -- one trunk state
-        against several sampled structures -- and is broadcast to match, so
-        the caller does not have to expand it.
+        A leading diffusion-sample dimension passes through untouched -- the
+        denoiser runs `diffusion_batch_size` samples at independent noise
+        levels and each one gets its own logits, which `sequence_loss`
+        averages over.
         """
-        if self.c_geom:
-            if geom is None:
-                raise ValueError(
-                    "this head was built with c_geom="
-                    f"{self.c_geom} and needs geometry features; pass them, "
-                    "or build it with c_geom=0 to read the trunk alone")
-            x = self.dropout(self.norm(s))
-            g = self.geom_norm(geom.to(x.dtype))
-            # Compare SHAPES, not ranks: one trunk state against N sampled
-            # structures is [..., 1, T, c_s] vs [..., N, T, c_geom] -- same
-            # rank, different size, which a rank test misses.
-            if x.shape[:-1] != g.shape[:-1]:
-                x = x.expand(*g.shape[:-1], x.shape[-1])
-            x = torch.cat([x, g], dim=-1)
-        else:
-            if geom is not None:
-                raise ValueError(
-                    "this head was built with c_geom=0 and ignores geometry; "
-                    "passing it silently would make the flag a lie")
-            x = self.dropout(self.norm(s))
-        return self.linear(x)
+        return self.linear(self.dropout(self.norm(x)))
 
 
 def restype_targets(

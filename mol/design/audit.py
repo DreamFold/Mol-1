@@ -191,7 +191,7 @@ class DesignAudit:
         cfg = self.cfg
         crop_mode = str(cfg.get("crop_mode", "paratope"))
 
-        if not cfg.get("crop_to_fv", True) and obs["trimmed_residues"]:
+        if not cfg.get("crop_to_fv", False) and obs["trimmed_residues"]:
             self._flag("crop_to_fv",
                        f"crop_to_fv is False yet {obs['trimmed_residues']} "
                        f"residues were trimmed as constant domain")
@@ -280,7 +280,7 @@ class DesignAudit:
         if self.n < 20:
             return out
 
-        if cfg.get("crop_to_fv", True) and t.total("trimmed_residues") == 0:
+        if cfg.get("crop_to_fv", False) and t.total("trimmed_residues") == 0:
             path = cfg.get("fv_spans_path") or ""
             out["crop_to_fv_is_inert"] = (
                 f"crop_to_fv is True but not one of {self.n} samples trimmed "

@@ -59,6 +59,7 @@ from biotite.structure import get_residue_starts
 
 from mol.data.constants import STD_RESIDUES
 from mol.data.tokenizer import Token, TokenArray
+from mol.design import codebook
 from mol.design.cdr import (CONTEXT_CUTOFF, GROUP_ANNOTATION, INSTANCES_KEY,
                             as_int, context_chains_for, fv_ranges_for)
 
@@ -201,6 +202,50 @@ def _rebuild_tokens(token_array, keep: np.ndarray, atom_names: np.ndarray):
 
 
 
+def _rebuild_tokens_from_gather(token_array, gather: np.ndarray,
+                                atom_names: np.ndarray):
+    """``_rebuild_tokens`` for a gather that may REPEAT an atom.
+
+    The keep-mask version maps old index to new with ``cumsum``, which assumes
+    each surviving atom appears exactly once. The codebook's surplus slots are
+    duplicated rows, so that mapping is one-to-many and the rebuild has to go
+    the other way: group OUTPUT positions by the token their source atom
+    belonged to.
+
+    The centre atom takes the FIRST output position of its source index. A
+    parked slot can duplicate the backbone ``N``, and ``CA`` is the centre for
+    every protein residue, so in practice the centre is never a duplicated
+    row -- but taking the first is correct either way.
+    """
+    owner = np.full(int(gather.max()) + 1 if len(gather) else 0, -1, dtype=int)
+    for position, token in enumerate(token_array):
+        for index in token.atom_indices:
+            if index < len(owner):
+                owner[index] = position
+
+    token_of_output = owner[gather]
+    first_output: dict[int, int] = {}
+    for out_index, src in enumerate(gather):
+        first_output.setdefault(int(src), out_index)
+
+    tokens, survivors = [], []
+    for position, token in enumerate(token_array):
+        members = np.flatnonzero(token_of_output == position)
+        if not len(members):
+            continue
+        centre = int(token.centre_atom_index)
+        if centre not in first_output:
+            raise AssertionError(
+                f"token {position} lost its centre atom under the gather")
+        fresh = Token(token.value, **dict(token._annot))
+        fresh.atom_indices = [int(i) for i in members]
+        fresh.atom_names = [str(atom_names[i]) for i in members]
+        fresh.centre_atom_index = int(first_output[centre])
+        tokens.append(fresh)
+        survivors.append(position)
+    return TokenArray(tokens), np.asarray(survivors, dtype=int)
+
+
 _UNK_REFERENCE: dict | None = None
 
 
@@ -251,6 +296,8 @@ def blank_sample(
     sequences: Optional[Mapping[str, str]] = None,
     instance: Optional[int] = None,
     prefer_chains: Sequence[str] = (),
+    identity: str = "sequence",
+    codebook_reference: str = "zero",
 ) -> BlankResult:
     """Pick a task, erase the chosen CDR loops, and report what was erased.
 
@@ -392,6 +439,11 @@ def blank_sample(
     # withholds structure conditioning instead, which needs the structure-group
     # channel (Stage 1b); until then it behaves as full_fold.
     original = _restype_of(atom_array.get_annotation("cano_seq_resname"))
+    # Snapshot BEFORE the rename below. The codebook lays a residue's slots
+    # out from its native name, and the rename to UNK is what hides that name
+    # from the model -- so the two must read different arrays.
+    native_resname = np.asarray(
+        atom_array.get_annotation("cano_seq_resname")).astype(str).copy()
     blanked_atoms = np.zeros(n_atoms, dtype=bool)
     if mode == "loop_design" and window:
         in_window = in_antibody & np.isin(groups, list(window))
@@ -413,7 +465,15 @@ def blank_sample(
             f"blanked {len(blanked_keys)}/{len(residues)} residues of the window")
         blanked_atoms = in_window & np.isin(keys, list(blanked_keys))
         in_window = blanked_atoms
-        keep &= ~(in_window & ~np.isin(names, BACKBONE_ATOMS))
+        if identity == "codebook":
+            # The side chain STAYS. Its atom count is the codebook's primary
+            # identity signal -- dropping it is precisely what reduced
+            # `rilango/sft_bk` to the N/O parking alone and collapsed it onto
+            # O. Only OXT goes, because it would make a C-terminal designed
+            # residue 15 atoms where every other one is 14.
+            keep &= ~(in_window & np.isin(names, codebook.EXCLUDED_ATOMS))
+        else:
+            keep &= ~(in_window & ~np.isin(names, BACKBONE_ATOMS))
         # The identity has to go from BOTH names: the featuriser reads
         # `cano_seq_resname` for restype, and `res_name` at three further
         # places (featurizer.py:282, 300, 494). "UNK" is in STD_RESIDUES, so
@@ -429,7 +489,8 @@ def blank_sample(
         # `_unk_reference` for the measurement. Every blanked residue now
         # carries UNK's geometry, so the four atoms are identical whatever
         # they used to be.
-        if "ref_pos" in atom_array.get_annotation_categories():
+        if (identity != "codebook"
+                and "ref_pos" in atom_array.get_annotation_categories()):
             reference = np.asarray(atom_array.ref_pos).copy()
             for atom_name, xyz in _unk_reference().items():
                 reference[in_window & (names == atom_name)] = xyz
@@ -441,9 +502,36 @@ def blank_sample(
         atom_array.set_annotation("distogram_rep_atom_mask", rep)
 
     # --- apply ---------------------------------------------------------------
-    new_tokens, survivors = _rebuild_tokens(
-        token_array, keep, np.asarray(atom_array.atom_name).astype(str))
-    bioassembly["atom_array"] = atom_array[keep]
+    plan = None
+    if identity == "codebook" and blanked_atoms.any():
+        plan = codebook.build_gather(atom_array, keep, blanked_atoms,
+                                     res_names=native_resname)
+        if plan.undesignable:
+            result.notes.append(
+                f"{len(plan.undesignable)} residue(s) left intact: atom count "
+                f"disagrees with the codeword, so they cannot be encoded")
+        new_tokens, survivors = _rebuild_tokens_from_gather(
+            token_array, plan.gather,
+            np.asarray(atom_array.atom_name).astype(str)[plan.gather])
+        bioassembly["atom_array"] = codebook.apply_gather(atom_array,
+                                                          plan.gather)
+        # `None` zeroes every designed slot -- boltzgen's rule, and the
+        # default. The "unk" arm exists only to A/B the out-of-distribution
+        # cost of an all-zero reference conformer on a pretrained folder;
+        # see `codebook._designed_reference`.
+        codebook.mask_reference(
+            bioassembly["atom_array"], plan.designed, plan.slot,
+            _unk_reference() if codebook_reference == "unk" else None)
+    else:
+        new_tokens, survivors = _rebuild_tokens(
+            token_array, keep, np.asarray(atom_array.atom_name).astype(str))
+        bioassembly["atom_array"] = atom_array[keep]
+    # One name for "where each output atom came from", so anything written
+    # after this point indexes the output array correctly whichever branch
+    # ran. Under the codebook the gather both drops and DUPLICATES rows, so
+    # `keep` no longer describes the output and using it would mis-size every
+    # later annotation.
+    output_index = plan.gather if plan is not None else np.flatnonzero(keep)
     bioassembly["token_array"] = new_tokens
 
     centres = np.array([int(t.centre_atom_index) for t in token_array],
@@ -540,9 +628,9 @@ def blank_sample(
             noise_std=binding_noise_std,
         )
         marks_full = drawn.marks
-        marks = marks_full[keep]
+        marks = marks_full[output_index]
         new_array.set_annotation(BINDING_ANNOTATION, marks)
-        kept_residues = residue_index[keep]
+        kept_residues = residue_index[output_index]
         result.binding_marks = tuple(
             int(len(np.unique(kept_residues[marks == cls]))) for cls in (1, 2))
         result.binding_task = drawn.task
@@ -613,7 +701,10 @@ def blank_for_sample(
         loop_design_rate=float(design_configs["loop_design_rate"]),
         mask_full_prob=float(design_configs["mask_full_prob"]),
         mask_ratio_min=float(design_configs["mask_ratio_min"]),
-        crop_to_fv=bool(design_configs.get("crop_to_fv", True)),
+        identity=str(design_configs.get("identity", "sequence") or "sequence"),
+        codebook_reference=str(
+            design_configs.get("codebook_reference", "zero") or "zero"),
+        crop_to_fv=bool(design_configs.get("crop_to_fv", False)),
         context_cutoff=float(design_configs.get("context_cutoff",
                                                 CONTEXT_CUTOFF)),
         specify_binding_sites=bool(design_configs.get("specify_binding_sites",

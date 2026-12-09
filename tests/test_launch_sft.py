@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -231,8 +232,17 @@ class TestImportOrdering:
             "'torch') if m in sys.modules]\n"
             "print('LEAKED:' + ','.join(bad) if bad else 'clean')\n" % str(REPO)
         )
+        # Hand the child the parent's sys.path. `conftest.py` appends the
+        # sibling checkouts (dfutils, protein) when they are not installed,
+        # and its docstring records that a dependency reinstall has removed
+        # those editable installs more than once. Without this the child
+        # dies at `mol/launch/sft.py:15` on `import dfutils` and the test
+        # reports an import-ORDERING failure that is really an install-state
+        # failure -- which is the opposite of informative.
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+            p for p in sys.path if p)}
         out = subprocess.run([sys.executable, "-c", code], cwd=REPO,
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, env=env)
         assert out.returncode == 0, out.stderr
         assert "clean" in out.stdout, out.stdout
 
@@ -433,3 +443,139 @@ class TestLocalMode:
         assert seen["payload"] == {"argv": ["--a", "1"]}
         assert seen["rank"] is None
         assert not ray.is_initialized()
+
+
+class TestRunLabel:
+    """What the dashboards call the run.
+
+    `RunConfig.name` is the label in the Anyscale and Ray dashboards and the
+    name of Ray Train's artifacts directory. It used to be `spec.name`, which
+    comes from the YAML and is therefore the SAME string for every run built
+    from it -- so every job read `mol1-sft` and there was no way to tell two
+    apart, and they all shared one artifacts directory.
+    """
+
+    def test_the_label_is_the_runs_identity_not_the_specs(self):
+        spec, _ = sft.build_spec(_args(run_name="00000306_lora-r16"))
+        assert spec.name == "mol1-sft"                  # the spec's own name
+        assert sft.run_label(spec) == "00000306_lora-r16"
+
+    def test_two_runs_from_one_spec_get_different_labels(self):
+        """The property that was broken: the label must discriminate."""
+        first, _ = sft.build_spec(_args(run_name="00000306_lora-r16"))
+        second, _ = sft.build_spec(_args(run_name="00000307_codebook"))
+        assert sft.run_label(first) != sft.run_label(second)
+
+    def test_the_label_matches_the_run_directory_and_wandb_id(self):
+        """One identity, not three that drift."""
+        spec, _ = sft.build_spec(_args(run_name="00000306_lora-r16",
+                                       set=["wandb_id=00000306"]))
+        label = sft.run_label(spec)
+        assert label == spec.flags["run_name"]
+        assert label.startswith(str(spec.flags["wandb_id"]))
+
+    def test_a_spec_with_no_run_name_falls_back_to_the_spec_name(self):
+        """Not reachable through submit_sft.py, which always sets run_name --
+        but a hand-rolled spec must not produce a `None` run directory."""
+        from dfutils.launch import RunSpec
+
+        spec = RunSpec(name="hand-rolled", flags={}, env={}, job={},
+                       num_workers=0, gpus_per_worker=0)
+        assert sft.run_label(spec) == "hand-rolled"
+
+    def test_run_passes_the_label_to_RunConfig(self):
+        """The wiring, not just the helper: a green helper with the old
+        `spec.name` still at the call site is exactly the bug."""
+        source = (REPO / "mol" / "launch" / "sft.py").read_text()
+        assert "name=run_label(spec)," in source
+        assert "name=spec.name," not in source
+
+
+class TestCheckpointDefault:
+    """`load_checkpoint_path` defaults to the released weights.
+
+    The failure it prevents is xid 382: `train.py:502` is a bare
+    `if self.configs.load_checkpoint_path:`, so an empty value loads nothing
+    and trains from random init in silence. That run folded nothing (eval
+    mse 298 against a loaded model's 96) and left every zero-initialised
+    head at its uniform-logit constant -- `resolved_loss` pinned at ln(2),
+    `distogram_loss` at ln(64) -- for 100 steps, with a plausible curve.
+    """
+
+    def test_nothing_provided_gets_the_released_weights(self):
+        spec, argv = sft.build_spec(_args())
+        assert spec.flags["load_checkpoint_path"].endswith(
+            sft.BASE_CHECKPOINT_RELATIVE)
+        i = argv.index("--load_checkpoint_path")
+        assert argv[i + 1] == spec.flags["load_checkpoint_path"]
+
+    def test_the_default_follows_the_specs_own_MOL_ROOT_DIR(self, tmp_path):
+        """Not a hardcoded path: a spec pointing elsewhere gets its own."""
+        weights = tmp_path / sft.BASE_CHECKPOINT_RELATIVE
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b"")
+        assert sft.resolve_base_checkpoint({"MOL_ROOT_DIR": str(tmp_path)}) == weights
+
+    def test_an_explicit_path_is_left_alone(self, tmp_path):
+        other = tmp_path / "other.pt"
+        other.write_bytes(b"")
+        spec, _ = sft.build_spec(_args(set=[f"load_checkpoint_path={other}"]))
+        assert spec.flags["load_checkpoint_path"] == str(other)
+
+    def test_random_init_stays_expressible_but_must_be_asked_for(self):
+        """xid 382's ablation is legitimate -- it just cannot be the default.
+
+        Absent and empty must stay distinguishable, which is why the default
+        keys on `in flags` rather than on truthiness.
+        """
+        spec, _ = sft.build_spec(_args(set=["load_checkpoint_path="]))
+        assert spec.flags["load_checkpoint_path"] == sft.RANDOM_WEIGHTS
+
+    def test_random_init_warns_loudly(self, caplog):
+        import logging as _logging
+        with caplog.at_level(_logging.WARNING, logger="mol.launch.sft"):
+            sft.build_spec(_args(set=["load_checkpoint_path="]))
+        assert "RANDOM INIT" in caplog.text
+
+    def test_an_empty_value_renders_as_its_own_argv_token(self):
+        """`--load_checkpoint_path ''` must stay a PAIR. If the empty value
+        collapsed, `parse_sys_args` would pair the flag with whatever came
+        next and silently mis-assign every flag after it."""
+        _, argv = sft.build_spec(_args(set=["load_checkpoint_path="]))
+        i = argv.index("--load_checkpoint_path")
+        assert argv[i + 1] == ""
+        assert len(argv) % 2 == 0
+
+    def test_a_missing_checkpoint_is_refused_before_the_cluster(self):
+        with pytest.raises(LaunchConfigError, match="does not exist"):
+            sft.build_spec(_args(set=["load_checkpoint_path=/no/such/w.pt"]))
+
+    def test_no_MOL_ROOT_DIR_anywhere_is_an_error_not_a_guess(self, monkeypatch):
+        monkeypatch.delenv("MOL_ROOT_DIR", raising=False)
+        with pytest.raises(LaunchConfigError, match="MOL_ROOT_DIR"):
+            sft.apply_checkpoint_default({}, {})
+
+    def test_resume_still_wins_over_the_default(self, tmp_path):
+        """The default must not out-rank a real resume.
+
+        `train_fn` appends the resume path AFTER the rendered argv, so both
+        keys are present and argparse's last-wins decides. That was already
+        true of `load_params_only`; adding a default made it true of the
+        checkpoint path too, so pin it.
+        """
+        ckpt = tmp_path / "00000306_lora-r16" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "250.pt").write_bytes(b"")
+        spec, argv = sft.build_spec(
+            _args(set=[f"base_dir={tmp_path}"], run_name="00000306_lora-r16"))
+        config = sft.build_config(spec, argv)
+        assert config["resume_from"].endswith("250.pt")
+
+        full = list(config["argv"]) + [
+            "--load_checkpoint_path", config["resume_from"],
+            "--load_params_only", "false"]
+        seen = {}
+        for key, value in zip(full[::2], full[1::2]):
+            seen[key] = value           # argparse semantics: last wins
+        assert seen["--load_checkpoint_path"] == config["resume_from"]
+        assert seen["--load_params_only"] == "false"

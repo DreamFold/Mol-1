@@ -487,29 +487,34 @@ class TestEndToEnd(unittest.TestCase):
     FV_SPANS = ("/mnt/shared_storage/datasets/pdb_antibody/"
                 "4_numbering/domains.parquet")
 
-    def test_the_shipped_spec_overflows_the_crop(self):
+    def test_the_fv_trim_is_what_makes_the_banked_set_fit(self):
         """Why `fv_spans_path` is a correctness setting, not a budget one.
 
-        With it unset -- the shipped default -- `crop_to_fv` is inert, so
-        the cropper is asked to bank the WHOLE antibody rather than its Fv:
-        436 tokens into a 384 crop. A banked set larger than the budget
-        cannot be kept whole, `get_crop_indices` skips its own assertion in
-        exactly that case (`n_task <= crop_size`, cropping.py:976), and
-        blanked loops can be evicted with nothing promising otherwise.
+        Without the trim the cropper is asked to bank the WHOLE antibody
+        rather than its Fv. A banked set larger than the budget cannot be
+        kept whole, `get_crop_indices` skips its own assertion in exactly
+        that case (`n_task <= crop_size`, cropping.py:976), and blanked
+        loops can be evicted with nothing promising otherwise. So the trim
+        is what makes Task 4b's guarantee APPLICABLE, not merely what frees
+        budget for the antigen.
 
-        So the Fv trim is what makes Task 4b's guarantee APPLICABLE at all,
-        not merely what frees budget for the antigen. Pins the defect so it
-        cannot regress silently; delete this test when the spec sets the
-        path.
+        Replaces `test_the_shipped_spec_overflows_the_crop`, which pinned
+        the defect while the spec left `fv_spans_path` empty and whose
+        docstring said to delete it once the spec set the path. Now the two
+        arms are an A/B on the trim rather than a statement about the
+        shipped default, so it keeps testing the mechanism even if the spec
+        changes again. Measured: the trim removes ~154 residues a sample,
+        and the banked set then fits at every size down to 256.
         """
-        at_384 = self._audit(crop_size=384).violations
-        self.assertIn("banked_set_exceeds_the_crop", at_384)
-        self.assertNotIn("crop_keeps_blanked_tokens", at_384)
-        # ...and the other half of the story: a 512 crop holds the whole
-        # untrimmed antibody, so the guarantee applies again even with the
-        # Fv trim off. That is why `train_crop_size` moved to 512.
-        at_512 = self._audit(crop_size=512).violations
-        self.assertNotIn("banked_set_exceeds_the_crop", at_512)
+        off = {"data.design.crop_to_fv": "false"}
+        self.assertIn("banked_set_exceeds_the_crop",
+                      self._audit(crop_size=384, **off).violations)
+        self.assertNotIn("banked_set_exceeds_the_crop",
+                         self._audit(crop_size=384).violations)
+        # A 512 crop holds the whole UNtrimmed antibody, which is why
+        # `train_crop_size` moved to 512 before the trim worked.
+        self.assertNotIn("banked_set_exceeds_the_crop",
+                         self._audit(crop_size=512, **off).violations)
 
     def test_with_the_fv_trim_the_guarantee_applies_and_holds(self):
         """The other arm, and the one that matters: once the banked set
@@ -520,12 +525,19 @@ class TestEndToEnd(unittest.TestCase):
         found = self._audit(**{"data.design.fv_spans_path": self.FV_SPANS}).violations
         self.assertEqual(found, {})
 
-    def test_crop_to_fv_is_inert_in_the_shipped_spec(self):
-        """Pins the live defect so it cannot be fixed silently and then
-        quietly regress. When fv_spans_path is set in sft.yaml this test
-        should start failing, and the right response is to delete it."""
-        audit = self._audit(n=24)
-        self.assertIn("crop_to_fv_is_inert", audit.aggregate_violations())
+    def test_the_shipped_spec_names_a_real_spans_table(self):
+        """Replaces `test_crop_to_fv_is_inert_in_the_shipped_spec`, which
+        pinned the defect and whose docstring said to delete it once
+        `fv_spans_path` was set. This is the other side of that pin: the
+        spec must keep naming a table that exists, or the trim goes back to
+        being inert -- now loudly, since `check_config` refuses it."""
+        import yaml
+        spec = yaml.safe_load((REPO / "config" / "train" / "sft.yaml").read_text())
+        path = Path(spec["flags"]["data.design.fv_spans_path"])
+        if not path.is_file():
+            self.skipTest(f"no numbering table at {path}")
+        self.assertNotIn("crop_to_fv_is_inert",
+                         self._audit(n=24).aggregate_violations())
 
     def test_pointing_fv_spans_at_the_table_makes_the_trim_happen(self):
         """The other half: the check is wired to something real, and the
@@ -538,14 +550,26 @@ class TestEndToEnd(unittest.TestCase):
         self.assertNotIn("crop_to_fv_is_inert", audit.aggregate_violations())
         self.assertGreater(audit.tally.mean("trimmed_residues"), 0)
 
+    #: Small enough that the two crop modes still differ. With the Fv trim
+    #: on, the default mode already keeps every mark at 256 and above, so a
+    #: comparison at the shipped size would assert nothing -- which is the
+    #: good news about the trim, not a reason to drop the test.
+    CROP_WHERE_MODES_DIFFER = 192
+
     def test_the_epitope_crop_mode_shows_up_in_the_audit(self):
         """The audit has to be able to see the difference between the two
-        crop modes, or it cannot be used to choose between them."""
-        default = self._audit(**{"data.design.specify_binding": 1.0,
+        crop modes, or it cannot be used to choose between them.
+
+        At crop 192: the default mode keeps 0 of 14 marks, `paratope+epitope`
+        keeps 14 of 14.
+        """
+        default = self._audit(crop_size=self.CROP_WHERE_MODES_DIFFER,
+                              **{"data.design.specify_binding": 1.0,
                                  "data.design.specify_not_binding": 0.0,
                                  "data.design.specify_binding_not_binding": 0.0,
                                  "data.design.specify_none": 0.0})
-        epitope = self._audit(**{"data.design.specify_binding": 1.0,
+        epitope = self._audit(crop_size=self.CROP_WHERE_MODES_DIFFER,
+                              **{"data.design.specify_binding": 1.0,
                                  "data.design.specify_not_binding": 0.0,
                                  "data.design.specify_binding_not_binding": 0.0,
                                  "data.design.specify_none": 0.0,

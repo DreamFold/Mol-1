@@ -122,3 +122,72 @@ class TestBijectionIsRefusedNotFaked(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDuplicateMolAtomIndex(unittest.TestCase):
+    """The geometric codebook makes `mol_atom_index` non-unique.
+
+    `apply_gather` parks a designed residue's surplus slots on its own N or
+    O and copies the source row's annotations wholesale, so each parked slot
+    carries the backbone atom's `mol_atom_index`. A first-occurrence lookup
+    then hands every copy the same source row, `build_permuted_indice`'s
+    result stops being a bijection, its assert fires, and
+    `chain_permutation.run` swallows the exception and trains against an
+    UNPERMUTED label for the whole crop.
+
+    Measured on xid 399 dump T_20261208_221200: 177 of 3412 atoms repeated a
+    `(mol_id, mol_atom_index)` pair -- exactly its 177 parked slots.
+    """
+
+    def _select(self, source, query):
+        from mol.utils.permutation.chain_permutation.heuristic import (
+            MultiChainPermutation,
+        )
+        src = torch.as_tensor(source, dtype=torch.long)
+        return MultiChainPermutation._select_atoms_by_mol_atom_index(
+            {"mol_atom_index": src,
+             "indices": torch.arange(len(src), dtype=torch.long)},
+            torch.as_tensor(query, dtype=torch.long),
+        )
+
+    def test_occurrence_rank(self):
+        from mol.utils.permutation.chain_permutation.heuristic import (
+            _occurrence_rank,
+        )
+        got = _occurrence_rank(torch.tensor([7, 3, 7, 7]))
+        self.assertEqual(got.tolist(), [0, 0, 1, 2])
+        self.assertEqual(_occurrence_rank(torch.tensor([], dtype=torch.long))
+                         .numel(), 0)
+
+    def test_repeated_indices_map_to_distinct_rows(self):
+        # 5 parks on 5, twice -- the codebook's shape in miniature.
+        out = self._select([4, 5, 5, 5, 6], [4, 5, 5, 5, 6])
+        idx = out["indices"]
+        self.assertTrue(bool(out["_found"].all()))
+        self.assertEqual(len(torch.unique(idx)), len(idx),
+                         f"not a bijection: {idx.tolist()}")
+
+    def test_the_nth_copy_pairs_with_the_nth_copy(self):
+        out = self._select([9, 9, 9], [9, 9, 9])
+        self.assertEqual(out["indices"].tolist(), [0, 1, 2])
+
+    def test_unique_indices_are_unchanged(self):
+        # The old behaviour, preserved exactly: with no duplicates every
+        # rank is 0 and the composite key is monotonic in the value.
+        source = [11, 3, 7, 25, 4]
+        query = [7, 25, 3]
+        out = self._select(source, query)
+        want = [source.index(q) for q in query]
+        self.assertEqual(out["indices"].tolist(), want)
+        self.assertTrue(bool(out["_found"].all()))
+
+    def test_a_missing_value_is_still_reported_absent(self):
+        out = self._select([1, 2, 2], [1, 2, 2, 99])
+        self.assertEqual(out["_found"].tolist(), [True, True, True, False])
+
+    def test_more_copies_in_the_query_than_the_source_are_absent(self):
+        # Three parked slots asking of a chain that only has two: the third
+        # has no counterpart and must be flagged, not silently aliased --
+        # that is what the non-bijection ValueError upstream reads.
+        out = self._select([8, 8], [8, 8, 8])
+        self.assertEqual(out["_found"].tolist(), [True, True, False])

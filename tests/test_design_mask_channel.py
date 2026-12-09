@@ -106,7 +106,8 @@ class TestPreflight:
 
     def test_all_off_reports_the_channel_off(self):
         assert check_config(self._cfg()) == {
-            "sequence_head": False, "lora": False, "mask_channel": False, "epitope": False}
+            "sequence_head": False, "lora": False, "mask_channel": False,
+            "epitope": False, "codebook": False}
 
     def test_enabling_it_is_reported(self):
         out = check_config(self._cfg(design_mask_channel={"enable": True}))

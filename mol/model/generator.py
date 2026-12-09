@@ -287,6 +287,7 @@ def sample_diffusion_training(
     diffusion_chunk_size: Optional[int] = None,
     use_conditioning: bool = True,
     enable_efficient_fusion: bool = False,
+    aux_out: Optional[dict] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Implements diffusion training as described in AF3 Appendix at page 23.
     It performances denoising steps from time 0 to time T.
@@ -356,9 +357,11 @@ def sample_diffusion_training(
             c_l=c_l,
             use_conditioning=use_conditioning,
             enable_efficient_fusion=enable_efficient_fusion,
+            aux_out=aux_out,
         )
     else:
         x_denoised = []
+        design_logits = []
         no_chunks = N_sample // diffusion_chunk_size + (
             N_sample % diffusion_chunk_size != 0
         )
@@ -369,6 +372,11 @@ def sample_diffusion_training(
             t_hat_noise_level_i = sigma[
                 ..., i * diffusion_chunk_size : (i + 1) * diffusion_chunk_size
             ]
+            # Each chunk writes its own logits, so collect per chunk and
+            # concatenate on the sample dim below -- otherwise the last
+            # chunk silently overwrites the rest and the sequence loss
+            # trains on `N_sample % diffusion_chunk_size` samples.
+            chunk_aux = {} if aux_out is not None else None
             x_denoised_i = denoise_net(
                 x_noisy=x_noisy_i,
                 t_hat_noise_level=t_hat_noise_level_i,
@@ -381,8 +389,13 @@ def sample_diffusion_training(
                 c_l=c_l,
                 use_conditioning=use_conditioning,
                 enable_efficient_fusion=enable_efficient_fusion,
+                aux_out=chunk_aux,
             )
             x_denoised.append(x_denoised_i)
+            if chunk_aux and "design_logits" in chunk_aux:
+                design_logits.append(chunk_aux["design_logits"])
         x_denoised = torch.cat(x_denoised, dim=-3)
+        if design_logits:
+            aux_out["design_logits"] = torch.cat(design_logits, dim=-3)
 
     return x_gt_augment, x_denoised, sigma

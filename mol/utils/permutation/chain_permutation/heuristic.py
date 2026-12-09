@@ -214,6 +214,29 @@ def _correct_symmetric_chains_for_one_sample(
     )
 
 
+def _occurrence_rank(x: torch.Tensor) -> torch.Tensor:
+    """How many earlier entries of `x` hold this same value.
+
+    `[7, 3, 7, 7]` -> `[0, 0, 1, 2]`. Used to make a repeated
+    `mol_atom_index` addressable: the codebook's parked slots inherit the
+    index of the backbone atom they duplicate, so the value alone no longer
+    identifies an atom.
+    """
+    if x.numel() == 0:
+        return x.clone()
+    order = torch.argsort(x, stable=True)
+    ordered = x[order]
+    positions = torch.arange(len(x), device=x.device)
+    is_first = torch.ones(len(x), dtype=torch.bool, device=x.device)
+    is_first[1:] = ordered[1:] != ordered[:-1]
+    # Index at which each value's run begins, carried forward along the run.
+    run_start = torch.cummax(torch.where(is_first, positions,
+                                         torch.zeros_like(positions)), 0)[0]
+    rank = torch.empty_like(positions)
+    rank[order] = positions - run_start
+    return rank
+
+
 class MultiChainPermutation(object):
     """Anchor-based heuristic method.
     Find the best match that maps predicted chains to chains in the true complex.
@@ -610,14 +633,37 @@ class MultiChainPermutation(object):
                 mol_atom_index, dtype=torch.float)
             out_dict["_found"] = found
             return out_dict
-        # searchsorted needs a sorted haystack; `mol_atom_index` is not
-        # guaranteed sorted within a chain, so sort explicitly and map back.
-        order = torch.argsort(source)
-        ordered = source[order]
-        position = torch.searchsorted(ordered, mol_atom_index)
+        # `mol_atom_index` is NOT unique under the geometric codebook: a
+        # designed residue's parked slots duplicate its own N or O, and
+        # `apply_gather` copies the source row's annotations wholesale, so
+        # the duplicates carry the source atom's index too. Measured on
+        # xid 399, dump T_20261208_221200: 177 of 3412 atoms repeat a
+        # `(mol_id, mol_atom_index)` pair -- exactly the 177 parked slots.
+        #
+        # Plain `searchsorted` answers with the FIRST occurrence, so all k
+        # copies collect the same source row, `build_permuted_indice`'s
+        # result stops being a bijection, and its assert fires. That
+        # exception is swallowed by `chain_permutation.run`, which falls
+        # back to the UNPERMUTED label for the whole crop -- the same
+        # silent failure mode the xid 375 rewrite above was written for.
+        #
+        # So match on (index, occurrence rank) instead: the n-th copy of a
+        # value pairs with the n-th copy on the other side. That is the
+        # right pairing because `gather_indices` emits a residue's slots in
+        # one deterministic order, and prediction and label are gathered
+        # from the same array. With no duplicates every rank is 0 and this
+        # reduces to the previous behaviour exactly.
+        n_rank = max(int(_occurrence_rank(source).max()),
+                     int(_occurrence_rank(mol_atom_index).max())) + 1
+        src_key = source * n_rank + _occurrence_rank(source)
+        qry_key = mol_atom_index * n_rank + _occurrence_rank(mol_atom_index)
+
+        order = torch.argsort(src_key)
+        ordered = src_key[order]
+        position = torch.searchsorted(ordered, qry_key)
         position = position.clamp(max=len(ordered) - 1)
         gather = order[position]
-        found = ordered[position] == mol_atom_index
+        found = ordered[position] == qry_key
 
         out_dict = {k: v[gather] for k, v in input_dict.items()}
         # `build_permuted_indice` calls this with only `mol_atom_index` and

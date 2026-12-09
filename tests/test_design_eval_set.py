@@ -263,28 +263,61 @@ class TestCroppedEvalLabels(unittest.TestCase):
         self.assertIn('log_dict["eval_cropped_label"] = float(cropped_label)', src)
 
 
-class TestEvalFirstAndCost(unittest.TestCase):
-    """Evaluate before the first optimizer step, and bound what that costs."""
+class TestEvalAtAndCost(unittest.TestCase):
+    """Evaluate at named steps, and bound what that costs."""
 
-    def test_eval_first_is_on_in_the_spec(self):
-        """Step 0 is the baseline every later eval is measured against."""
+    def test_the_spec_declares_eval_at_as_a_list_of_steps(self):
+        """The VALUE is a run decision -- [0] reproduces the old `eval_first`,
+        [] leaves the interval in sole charge. What the spec must not do is
+        carry the removed key or a scalar, either of which the renderer would
+        pass through and the parser would then read as one step."""
         import yaml
 
         spec = yaml.safe_load((REPO / "config" / "train" / "sft.yaml").read_text())
-        self.assertTrue(spec["flags"]["eval_first"])
+        self.assertNotIn("eval_first", spec["flags"])
+        self.assertIsInstance(spec["flags"]["eval_at"], list)
+        self.assertTrue(all(isinstance(s, int) for s in spec["flags"]["eval_at"]))
 
-    def test_eval_first_runs_evaluate_before_the_loop(self):
-        """It is the existing `train.py` branch doing the work, not new
-        code -- assert the branch still exists rather than re-implementing
-        the check."""
+    def test_eval_at_defaults_to_empty_and_parses_a_list(self):
+        """An empty default must survive the parser: `ListValue([])` used to
+        be unrepresentable, so the entry could not have an empty default at
+        all."""
+        self.assertEqual(build().eval_at, [])
+        self.assertEqual(build("--eval_at 1,10").eval_at, [1, 10])
+
+    def test_eval_at_fires_before_the_step_it_names(self):
+        """"At step k" has to mean the model that has taken k steps, or
+        `eval_at: [0]` scores a model that has already moved once and the
+        baseline is not a baseline."""
         import inspect
 
         from mol.runner.train import MolTrainer
 
         src = inspect.getsource(MolTrainer.run)
-        head = src[:src.index("use_ema")]
-        self.assertIn("eval_first", head)
-        self.assertIn("self.evaluate()", head)
+        body = src[src.index("for batch in self.train_dl"):]
+        trigger = body.index("self.step in eval_at")
+        self.assertLess(trigger, body.index("self.train_step(batch)"))
+
+    def test_eval_at_is_gated_on_the_accumulation_boundary(self):
+        """Without the gate the whole eval set reruns once per micro-batch,
+        since `self.step` is constant across an accumulation window."""
+        import inspect
+
+        from mol.runner.train import MolTrainer
+
+        src = inspect.getsource(MolTrainer.run)
+        self.assertIn(
+            "self.global_step % self.iters_to_accumulate == 0", src)
+
+    def test_eval_only_still_returns_without_training(self):
+        import inspect
+
+        from mol.runner.train import MolTrainer
+
+        src = inspect.getsource(MolTrainer.run)
+        head = src[:src.index("eval_at = ")]
+        self.assertIn("if self.configs.eval_only:", head)
+        self.assertIn("return", head)
 
     def test_the_eval_set_is_bounded(self):
         """An eval runs the full sampler -- N_sample x N_step sequential

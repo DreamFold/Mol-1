@@ -1188,6 +1188,13 @@ class AtomAttentionDecoder(nn.Module):
             n_keys=n_keys,
             blocks_per_ckpt=blocks_per_ckpt,
         )
+        # Attached by `Mol.__init__` for design runs, left None otherwise, so
+        # a non-design checkpoint gains no state-dict keys. Named
+        # `design_sequence_head` and not something shorter because
+        # `--ema_mutable_param_keywords` and LoRA's `also_trainable` both
+        # match on that string; renaming it here would silently freeze the
+        # head's EMA copy, which is invisible in a training curve.
+        self.design_sequence_head: Optional[nn.Module] = None
 
     def forward(
         self,
@@ -1230,7 +1237,25 @@ class AtomAttentionDecoder(nn.Module):
             q, c_skip, p_skip, inplace_safe=inplace_safe, chunk_size=chunk_size
         )
 
+        # Residue identity, read from the SAME atom activations that produce
+        # the position update -- BoltzGen's `predict_res_type`
+        # (`encoders.py:724`). Pooling to tokens with `reduce="mean"` and not
+        # BoltzGen's `scatter_add_`: a sum makes the logit scale depend on how
+        # many atoms a token has, and under the codebook that count IS the
+        # identity signal, so a summing head could read the answer off the
+        # magnitude instead of the geometry.
+        logits = None
+        if self.design_sequence_head is not None:
+            logits = self.design_sequence_head(
+                aggregate_atom_to_token(
+                    x_atom=q,
+                    atom_to_token_idx=atom_to_token_idx,
+                    n_token=a.shape[-2],
+                    reduce="mean",
+                )
+            )
+
         # Map to positions update
         r = self.linear_no_bias_out(self.layernorm_q(q))
 
-        return r
+        return r, logits

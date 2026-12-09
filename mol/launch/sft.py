@@ -37,6 +37,16 @@ REQUIRED_FLAGS: tuple[str, ...] = (
 # Values that become path components.
 PATH_FLAGS: tuple[str, ...] = ("project", "run_name", "base_dir")
 
+# The released weights, at the path the whole repo already agrees on --
+# README.md, docs/installation.md and `mol.data.sources.RELATIVE_PATH`
+# ("checkpoint/mol-1-base.pt"). Resolved against the spec's OWN
+# `MOL_ROOT_DIR` rather than hardcoded, so a spec pointing somewhere else
+# gets the checkpoint from there.
+BASE_CHECKPOINT_RELATIVE: str = "checkpoint/mol-1-base.pt"
+
+#: Explicitly asking for an untrained model: `--set load_checkpoint_path=`.
+RANDOM_WEIGHTS: str = ""
+
 
 def train_fn(config: dict) -> None:
     """
@@ -183,6 +193,73 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
             )
 
 
+def resolve_base_checkpoint(env: dict[str, Any]) -> Optional[Path]:
+    """`$MOL_ROOT_DIR/checkpoint/mol-1-base.pt`, from the spec's env.
+
+    The spec's own `MOL_ROOT_DIR` wins over this process's, because the spec
+    is what the worker will run under. Returns None when neither sets one,
+    which `apply_checkpoint_default` then reports rather than guessing.
+    """
+    root = env.get("MOL_ROOT_DIR") or os.environ.get("MOL_ROOT_DIR")
+    return Path(str(root)) / BASE_CHECKPOINT_RELATIVE if root else None
+
+
+def apply_checkpoint_default(flags: dict[str, Any],
+                             env: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Default `load_checkpoint_path` to the released weights.
+
+    Returns the override to apply, or None to leave the flags alone.
+
+    WHY THIS EXISTS. `mol/runner/train.py:502` is a bare
+    `if self.configs.load_checkpoint_path:` -- an empty value loads nothing
+    and trains from random init, silently. xid 382 did exactly that for 100
+    steps: it folds nothing (eval mse 298 against a loaded model's 96) and
+    every zero-initialised head sits at its uniform-logit value forever
+    (`resolved_loss` pinned at ln(2), `distogram_loss` at ln(64)). The run
+    looks healthy unless you recognise those constants.
+
+    Three cases, and the middle one is why "absent" and "empty" must stay
+    distinguishable:
+
+    * key absent        -> the released weights. Nothing was provided.
+    * key present, ""   -> random init, on purpose (xid 382's ablation).
+                           Kept expressible, but it now has to be asked for.
+    * key present, path -> that path, untouched.
+    """
+    if "load_checkpoint_path" in flags:
+        if str(flags["load_checkpoint_path"]) == RANDOM_WEIGHTS:
+            logger.warning(
+                "load_checkpoint_path is empty: training from RANDOM INIT. "
+                "No weights are loaded, the zero-initialised heads stay at "
+                "uniform logits, and the loss curve still looks plausible. "
+                "Omit the flag to start from %s.", BASE_CHECKPOINT_RELATIVE)
+        return None
+
+    default = resolve_base_checkpoint(env)
+    if default is None:
+        raise LaunchConfigError(
+            "no load_checkpoint_path and no MOL_ROOT_DIR to derive one from. "
+            "Set MOL_ROOT_DIR in the spec's env, pass "
+            "--set load_checkpoint_path=/path/to/weights.pt, or ask for an "
+            "untrained model with --set load_checkpoint_path=")
+    logger.info("load_checkpoint_path defaulted to %s", default)
+    return {"flags": {"load_checkpoint_path": str(default)}}
+
+
+def check_checkpoint_exists(flags: dict[str, Any]) -> None:
+    """A named checkpoint must be there, checked before the cluster spins up.
+
+    Not a redundant guard: the trainer's own failure for a missing path is a
+    `FileNotFoundError` minutes into a job, after provisioning. An empty
+    value is the deliberate random-init case and is left alone.
+    """
+    path = str(flags.get("load_checkpoint_path", RANDOM_WEIGHTS))
+    if path and not Path(path).exists():
+        raise LaunchConfigError(
+            f"load_checkpoint_path={path} does not exist. Fix the path, or "
+            f"ask for an untrained model with --set load_checkpoint_path=")
+
+
 def resolve_resume(flags: dict[str, Any]) -> Optional[Path]:
     """
     The latest checkpoint of this run, if it has one.
@@ -215,6 +292,17 @@ def build_config(spec: RunSpec, argv: list[str]) -> dict[str, Any]:
     }
 
 
+def run_label(spec: RunSpec) -> str:
+    """What this run is called everywhere a human looks.
+
+    `<xid>_<name>`, the same string as the run directory, the wandb run and
+    the job metadata. Falls back to the spec's own name only when a spec
+    carries no `run_name` -- which `submit_sft.py` always sets, so the
+    fallback is for a hand-rolled spec rather than a normal run.
+    """
+    return str(spec.flags.get("run_name") or spec.name)
+
+
 def run(spec: RunSpec, argv: list[str], storage_path: Optional[str] = None,
         max_failures: int = 0) -> Any:
     """
@@ -230,8 +318,14 @@ def run(spec: RunSpec, argv: list[str], storage_path: Optional[str] = None,
         resources_per_worker=({"GPU": spec.gpus_per_worker}
                               if spec.gpus_per_worker else None),
     )
+    # `RunConfig.name` is what the Anyscale and Ray dashboards label the run
+    # with, and what names Ray Train's artifacts directory. It must be the
+    # RUN's identity (`<xid>_<name>`), not the SPEC's: `spec.name` comes from
+    # the YAML, so it is the same string for every run built from it and
+    # every job showed up as "mol1-sft" with no way to tell them apart. It
+    # also meant every run shared one artifacts directory.
     run_config = RunConfig(
-        name=spec.name,
+        name=run_label(spec),
         storage_path=storage_path,
         failure_config=FailureConfig(max_failures=max_failures),
     )
@@ -256,8 +350,17 @@ def build_spec(args: argparse.Namespace) -> tuple[RunSpec, list[str]]:
     if args.run_name:
         overrides.append({"flags": {"run_name": args.run_name}})
 
+    # Resolved against the merged flags/env, so `--set` still decides and
+    # the default only fills a gap. Re-merged rather than mutated: RunSpec is
+    # frozen, and `as_record` promises exactly one value per key.
+    probe = RunSpec.from_yaml(args.spec, *overrides, list_keys=LIST_FLAGS)
+    fallback = apply_checkpoint_default(probe.flags, probe.env)
+    if fallback:
+        overrides.append(fallback)
+
     spec = RunSpec.from_yaml(args.spec, *overrides, list_keys=LIST_FLAGS)
     check_flag_names(spec.flags)
+    check_checkpoint_exists(spec.flags)
     check_design_consistency(spec.flags)
     argv = validate(spec, required=REQUIRED_FLAGS, path_flags=PATH_FLAGS)
     return spec, argv
@@ -303,6 +406,10 @@ def main(argv_in: Optional[list[str]] = None) -> int:
     if args.dry_run:
         record = spec.as_record()
         record["resume_from"] = build_config(spec, argv)["resume_from"]
+        # What the dashboards will call this run. In the record because it
+        # is derived, not configured -- and because "which run is this in
+        # the dashboard" was unanswerable before it had its own line.
+        record["run_label"] = run_label(spec)
         # print, not logger: under --dry-run this IS the command's
         # output. Logging it would send it to stderr behind a level
         # prefix and stop `--dry-run | jq` working.

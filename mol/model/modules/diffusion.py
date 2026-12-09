@@ -574,7 +574,7 @@ class DiffusionModule(nn.Module):
         # Fine-grained checkpoint for finetuning stage 2 (token num: 768) for avoiding OOM
         if blocks_per_ckpt and self.use_fine_grained_checkpoint:
             checkpoint_fn = get_checkpoint_fn()
-            r_update = checkpoint_fn(
+            r_update, design_logits = checkpoint_fn(
                 self.atom_attention_decoder,
                 input_feature_dict["atom_to_token_idx"],
                 a_token,
@@ -586,7 +586,7 @@ class DiffusionModule(nn.Module):
             )
         else:
             # Broadcast token activations to atoms and run Sequence-local Atom Attention
-            r_update = self.atom_attention_decoder(
+            r_update, design_logits = self.atom_attention_decoder(
                 atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
                 a=a_token,
                 q_skip=q_skip,
@@ -596,7 +596,7 @@ class DiffusionModule(nn.Module):
                 chunk_size=chunk_size,
             )
 
-        return r_update
+        return r_update, design_logits
 
     def forward(
         self,
@@ -614,6 +614,7 @@ class DiffusionModule(nn.Module):
         use_conditioning: bool = True,
         enable_efficient_fusion: bool = False,
         projected_pair_biases: Optional[ProjectedPairBiases] = None,
+        aux_out: Optional[dict] = None,
     ) -> torch.Tensor:
         """One step denoise: x_noisy, noise_level -> x_denoised
 
@@ -659,7 +660,7 @@ class DiffusionModule(nn.Module):
         # Compute the update given r_noisy (the scaled x_noisy)
         # As in EDM:
         #     r_update = F(r_noisy, c_noise(sigma))
-        r_update = self.f_forward(
+        r_update, design_logits = self.f_forward(
             r_noisy=r_noisy,
             t_hat_noise_level=t_hat_noise_level,
             input_feature_dict=input_feature_dict,
@@ -675,6 +676,13 @@ class DiffusionModule(nn.Module):
             enable_efficient_fusion=enable_efficient_fusion,
             projected_pair_biases=projected_pair_biases,
         )
+        # The design head's logits leave by this side channel rather than by
+        # the return value. `forward` is called once per denoising step by
+        # the sampler (`generator.py:347`, `:372`) and every caller wants
+        # coordinates; only the training path wants logits, so widening the
+        # return type would touch each of them for a value they discard.
+        if aux_out is not None and design_logits is not None:
+            aux_out["design_logits"] = design_logits
 
         # Rescale updates to positions and combine with input positions
         # As in EDM:

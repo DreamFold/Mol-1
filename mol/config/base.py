@@ -34,14 +34,22 @@ basic_configs = {
     "eval_interval": RequiredValue(int),
     "log_interval": RequiredValue(int),
     "checkpoint_interval": -1,
-    "eval_first": False,  # run evaluate() before training steps
+    # Steps at which to evaluate, on top of `eval_interval`. "At step k"
+    # means the model that has taken k steps, so [0] evaluates the
+    # untrained starting point -- the baseline every later eval number is
+    # read against. Empty means the interval alone decides.
+    "eval_at": ListValue([], dtype=int),
     "iters_to_accumulate": 1,
     "finetune_params_with_substring": [
         ""
     ],  # params with substring will be finetuned with different learning rate: finetune_optim_configs["lr"]
     "eval_only": False,
-    # Empty falls back to load_checkpoint_dir/<model_name>.pt, i.e.
-    # $MOL_ROOT_DIR/checkpoint/mol-1-base.pt. Override with --load_checkpoint_path.
+    # Empty means LOAD NOTHING: `train.py:502` is a bare
+    # `if self.configs.load_checkpoint_path:`, so an empty value trains from
+    # random init rather than falling back to anything. (Inference does fall
+    # back to $MOL_ROOT_DIR/checkpoint/mol-1-base.pt; training does not, and
+    # this comment used to claim otherwise.) `mol.launch.sft` defaults it to
+    # the released weights, so only a run that asks for it gets random init.
     "load_checkpoint_path": "",
     "load_ema_checkpoint_path": "",
     "load_strict": True,
@@ -399,6 +407,24 @@ loss_configs = {
                 "weight_dna": 5.0,
                 "weight_rna": 5.0,
                 "weight_ligand": 10.0,
+                # Multiplier on the codebook's parked surplus slots. 1.0 is a
+                # bit-exact no-op. Affects the MSE term only, never the Kabsch
+                # alignment -- see MSELoss.forward.
+                #
+                # LEAVE AT 1.0. Raising it is counterproductive, and the
+                # reason is arithmetic rather than empirical. The model
+                # cannot tell a parked slot from a real one -- `n_real` is
+                # precisely the hidden variable the codebook encodes -- so a
+                # "park slot k" policy applies to both. For a slot with
+                # fake-probability p, parking beats not parking when
+                #     (1 - p) * d**2  <  p * w * d**2   <=>   p > 1 / (1 + w)
+                # At w=1 only slots with p > 0.5 park. At w=4 anything with
+                # p > 0.2 parks, and the mean fake rate over slots 4..13 is
+                # 5.8/10 = 0.58 -- so ALL ten park. Measured on xid 403/404:
+                # total parked slots went 6.5 -> 9.97 of 10 against a true
+                # 5.8-6.4, which collapses the real side chain onto the
+                # backbone and forces `undecodable` to exactly 1.000.
+                "fake_atom_weight": 1.0,
                 "eps": 1e-6,
             },
             "bond": {

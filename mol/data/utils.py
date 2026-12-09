@@ -1040,6 +1040,7 @@ def get_data_shape_dict(
         "is_rna": (num_atom,),
         "is_dna": (num_atom,),
         "is_ligand": (num_atom,),
+        "fake_atom_mask": (num_atom,),  # codebook runs only
         "distogram_rep_atom_mask": (num_atom,),
         "pae_rep_atom_mask": (num_atom,),
         "plddt_m_rep_atom_mask": (num_atom,),

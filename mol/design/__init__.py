@@ -5,6 +5,7 @@ Antibody CDR design: turning Mol-1's folding objective into a design one.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 __all__ = ["check_config", "DesignConfigError"]
@@ -51,10 +52,102 @@ def check_config(configs: Any) -> dict[str, bool]:
     )
     blanking = bool(_get(configs, "data", "design", "enable", default=False))
     confidence_only = bool(_get(configs, "train_confidence_only", default=False))
+    identity = str(_get(configs, "data", "design", "identity",
+                        default="sequence") or "sequence")
 
-    if not (head or lora or alpha or mask_channel or epitope):
+    # The codebook needs checking even with every head and channel off: it IS
+    # the alternative to the head, so "nothing is switched on" is exactly the
+    # configuration it runs in.
+    # Validated BEFORE the all-off early return. A typo'd identity leaves
+    # `codebook` False, so with every head and channel off the early return
+    # would swallow it and the run would quietly train the default -- which
+    # is the exact silent-fallback this check exists to prevent.
+    from mol.design.identity import MECHANISMS
+
+    if identity not in MECHANISMS:
+        raise ValueError(
+            f"data.design.identity is {identity!r}; choose one of "
+            f"{sorted(MECHANISMS)}")
+
+    codebook = identity == "codebook"
+
+    # Same silent-fallback argument as `identity` above: an unrecognised
+    # value would fall through to the zero arm and the run would train a
+    # reference geometry nobody asked for, with nothing in the log saying so.
+    reference = str(_get(configs, "data", "design", "codebook_reference",
+                         default="zero") or "zero")
+    if reference not in ("zero", "unk"):
+        raise ValueError(
+            f"data.design.codebook_reference is {reference!r}; choose "
+            f"'zero' (boltzgen: every designed slot at the origin) or "
+            f"'unk' (UNK's N/CA/C/O on slots 0-3, origin beyond)")
+
+    # A trim that cannot run. `crop_to_fv` is read by the blanker, but the
+    # spans come from a parquet named by `fv_spans_path`, and
+    # `dataset.py:373` treats an empty path as "no spans" and disables the
+    # trim in silence. The run then keeps both constant domains inside the
+    # crop, so the antigen's share of the budget is far smaller than the
+    # config claims -- and nothing says so. Measured on xid 389:
+    # `crop_to_fv: true`, `fv_spans_path: ''`, and not one residue trimmed
+    # across 44 samples.
+    #
+    # An error, not a warning, because the two readings of this config
+    # produce materially different training data and only one of them was
+    # intended. Set `crop_to_fv: false` to mean it.
+    if blanking and bool(_get(configs, "data", "design", "crop_to_fv",
+                              default=False)):
+        spans = str(_get(configs, "data", "design", "fv_spans_path",
+                         default="") or "")
+        if not spans:
+            raise DesignConfigError(
+                "data.design.crop_to_fv is True but data.design.fv_spans_path "
+                "is empty, so the Fv trim would silently never run and the "
+                "constant domains would stay in the crop. Point it at the "
+                "spans parquet, or set crop_to_fv=False."
+            )
+        if not Path(spans).exists():
+            raise DesignConfigError(
+                f"data.design.fv_spans_path={spans!r} does not exist. The "
+                "table is read lazily at the first sample, so this would "
+                "otherwise surface as a dataloader worker crash minutes into "
+                "the run."
+            )
+
+
+    if not (head or lora or alpha or mask_channel or epitope or codebook):
         return {"sequence_head": False, "lora": False, "mask_channel": False,
-                "epitope": False}
+                "epitope": False, "codebook": False}
+
+    if codebook:
+        # Two mechanisms for one quantity. Both would train, the head would
+        # take the gradient the codebook is supposed to need, and the A/B
+        # this flag exists to run would be measuring their sum.
+        if head:
+            raise ValueError(
+                "data.design.identity='codebook' and "
+                "design_sequence_head.enable=True are mutually exclusive: "
+                "they are two mechanisms for the same quantity. Switch the "
+                "head off to run the codebook.")
+        if alpha:
+            raise ValueError(
+                "data.design.identity='codebook' with "
+                "loss.weight.design_sequence=%r, but the codebook emits no "
+                "logits so that term can never fire. Set it to 0." % alpha)
+        if not blanking:
+            raise ValueError(
+                "data.design.identity='codebook' needs data.design.enable="
+                "True; the 14-slot layout is built by the blanker, so with "
+                "blanking off nothing is ever encoded.")
+
+        # A codeword whose atom count disagrees with the CCD produces a
+        # residue that can never decode. Catch it here, not 2,000 steps in.
+        from mol.design.codebook import validate_against_ccd
+
+        problems = validate_against_ccd()
+        if problems:
+            raise ValueError(
+                "the geometric codebook disagrees with Mol-1's CCD:\n  "
+                + "\n  ".join(problems))
 
     # The epitope channel reads `binding_type`, which only the blanker
     # writes. Without blanking the key is absent everywhere, the channel
@@ -96,13 +189,16 @@ def check_config(configs: Any) -> dict[str, bool]:
 
     # The geometry-reading variant needs an SE(3)-invariant feature extractor
     # (`mol/design/geometry.py` on rilango/mol1_gen) that is not ported. The
-    # head would otherwise be built with c_geom=0 and silently ignore the
-    # flag, which is the kind of lie that costs a day of A/B confusion.
+    # head would otherwise ignore the flag silently, which is the kind of lie
+    # that costs a day of A/B confusion. Still refused now that the head
+    # reads the diffusion decoder: those are LEARNED activations, not the
+    # hand-crafted invariant features this flag asks for.
     if head and use_coords:
         raise DesignConfigError(
             "design_sequence_head.use_coordinates is True, but the geometry "
             "feature extractor is not ported yet, so the head would read the "
-            "trunk alone and the flag would do nothing. Set it to False."
+            "decoder's activations alone and the flag would do nothing. Set "
+            "it to False."
         )
 
     # A head with nothing blanked. Every batch would reach the loss with an
@@ -214,8 +310,14 @@ def check_config(configs: Any) -> dict[str, bool]:
                 "evaluation reads the EMA copy. Add them."
             )
 
-    logger.info("design: sequence_head=%s lora=%s mask_channel=%s "
-                "epitope=%s design_sequence=%s",
+    # `identity` names WHICH mechanism carries residue identity, and it is
+    # the one setting whose misconfiguration is invisible in a loss curve:
+    # under the codebook there is no sequence term at all, so a run that
+    # silently fell back to "sequence" with the head off would log a
+    # plausible-looking diffusion loss and learn no sequence whatsoever.
+    logger.info("design: identity=%s reference=%s sequence_head=%s lora=%s "
+                "mask_channel=%s epitope=%s design_sequence=%s",
+                identity, reference if codebook else "-",
                 head, lora, mask_channel, epitope, alpha)
     return {"sequence_head": head, "lora": lora, "mask_channel": mask_channel,
-            "epitope": epitope}
+            "epitope": epitope, "codebook": codebook}

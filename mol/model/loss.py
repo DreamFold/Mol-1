@@ -1078,6 +1078,7 @@ class MSELoss(nn.Module):
         weight_dna: float = 5.0,
         weight_rna: float = 5.0,
         weight_ligand: float = 10.0,
+        fake_atom_weight: float = 1.0,
         eps: float = 1e-6,
         reduction: str = "mean",
     ) -> None:
@@ -1086,6 +1087,7 @@ class MSELoss(nn.Module):
         self.weight_dna = weight_dna
         self.weight_rna = weight_rna
         self.weight_ligand = weight_ligand
+        self.fake_atom_weight = fake_atom_weight
         self.eps = eps
         self.reduction = reduction
 
@@ -1165,6 +1167,7 @@ class MSELoss(nn.Module):
         is_rna: torch.Tensor,
         is_ligand: torch.Tensor,
         per_sample_scale: torch.Tensor = None,
+        fake_atom_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """MSELoss
 
@@ -1179,6 +1182,9 @@ class MSELoss(nn.Module):
                 [N_atom] or [..., N_atom]
             per_sample_scale (torch.Tensor, optional): whether to scale the loss by the per-sample noise-level.
                 [..., N_sample]
+            fake_atom_mask (torch.Tensor, optional): the codebook's parked
+                surplus slots, whose coordinate duplicates a backbone atom.
+                [N_atom] or [..., N_atom]. Absent means no parked atoms.
 
         Returns:
             torch.Tensor: the weighted mse loss.
@@ -1195,6 +1201,19 @@ class MSELoss(nn.Module):
                 is_rna=is_rna,
                 is_ligand=is_ligand,
             )
+
+        # Reweight the codebook's parked slots. DELIBERATELY after
+        # `weighted_rigid_align` above and not inside it: the alignment weight
+        # decides which atoms the Kabsch fit is pulled towards, and letting a
+        # handful of duplicated backbone coordinates dominate that would
+        # rotate the whole complex to suit them. BoltzGen draws the same line
+        # -- its `align_weights` is mol-type only and `fake_atom_weight`
+        # multiplies the MSE term alone (`diffusion.py:812`).
+        if fake_atom_mask is not None and self.fake_atom_weight != 1.0:
+            m = fake_atom_mask.to(weight.dtype)
+            if weight.dim() > m.dim():
+                m = expand_at_dim(m, dim=-2, n=weight.size(-2))
+            weight = weight * ((1 - m) + m * self.fake_atom_weight)
 
         # Calculate MSE loss
         per_atom_se = ((pred_coordinate - true_coordinate_aligned) ** 2).sum(
@@ -1730,6 +1749,7 @@ class MolLoss(nn.Module):
                         is_dna=feat_dict["is_dna"],
                         is_ligand=feat_dict["is_ligand"],
                         per_sample_scale=diffusion_per_sample_scale,
+                        fake_atom_mask=feat_dict.get("fake_atom_mask"),
                     ),
                 }
             )

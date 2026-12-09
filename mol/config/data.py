@@ -27,6 +27,13 @@ from mol.config.types import GlobalConfigValue, ListValue
 
 MOL_ROOT_DIR = os.environ.get("MOL_ROOT_DIR", str(Path.home()))
 
+# The Protenix 2026.01.01 data release, fetched by
+# scripts/database/fetch_protenix_data.sh. Kept in its own subtree rather
+# than merged into MOL_ROOT_DIR because it ships its own `common/`, which
+# would otherwise overwrite Mol-1's.
+PROTENIX_DIR = os.environ.get(
+    "PROTENIX_DIR", os.path.join(MOL_ROOT_DIR, "protenix"))
+
 default_test_configs = {
     "sampler_configs": {
         "sampler_type": "uniform",
@@ -85,11 +92,19 @@ data_configs = {
         "loop_design_rate": 0.5,
         "mask_full_prob": 0.5,
         "mask_ratio_min": 0.15,
-        "crop_to_fv": True,
+        # Off by default: the trim needs `fv_spans_path`, and check_config
+        # refuses crop_to_fv without it rather than letting it look enabled.
+        "crop_to_fv": False,
         "context_cutoff": 8.0,
         "fv_spans_path": "",
         "crop_mode": "paratope",
         "crop_spatial_only": True,
+        # Which mechanism carries residue identity: "sequence" (a head on the
+        # trunk) or "codebook" (14 slots, identity in atom placement).
+        "identity": "sequence",
+        # Codebook only. "zero" puts every designed slot's ref_pos at the
+        # origin, as boltzgen does; "unk" keeps UNK's N/CA/C/O on slots 0-3.
+        "codebook_reference": "zero",
         # Epitope marks (Task 8). The four shares are boltzgen's shipped
         # defaults and must sum to 1; specify_none=1.0 switches the marks
         # off while leaving the draw order intact.
@@ -207,7 +222,7 @@ data_configs = {
         # full sampler (N_sample 5 x N_step 200 = 1,000 sequential denoiser
         # calls per structure), so all 133 holdout structures is a long job
         # to repeat at every `eval_interval`. -1 evaluates the whole set.
-        # Raise it once the per-structure cost is known -- `eval_first`
+        # Raise it once the per-structure cost is known -- `eval_at: [0]`
         # measures that for you before any training time is spent.
         "limits": 24,
     },
@@ -229,6 +244,68 @@ data_configs = {
             },
         },
         **deepcopy(default_weighted_pdb_configs),
+    },
+    # The Protenix 2026.01.01 release, under PROTENIX_DIR. Same filter the
+    # base checkpoint's lineage used: released before 2021-09-30, <=20 chains,
+    # resolution <=4.5 A. Training reads bioassembly_dict_dir and
+    # indices_fpath; mmcif_dir is only consulted on the template path.
+    "protenix": {
+        "base_info": {
+            "mmcif_dir": os.path.join(PROTENIX_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                PROTENIX_DIR, "mmcif_bioassembly"
+            ),
+            "indices_fpath": os.path.join(
+                PROTENIX_DIR,
+                "indices/indices_20260107-20chains_before_2021-09-30_res4.5.csv.gz",
+            ),
+            "pdb_list": "",
+            "random_sample_if_failed": True,
+            "max_n_token": -1,
+            "use_reference_chains_only": False,
+            "exclusion": {
+                "mol_1_type": ListValue(["ions"]),
+                "mol_2_type": ListValue(["ions"]),
+            },
+        },
+        **deepcopy(default_weighted_pdb_configs),
+    },
+    # Held-out folding eval: the prior-erosion alarm the design runs need.
+    "protenix_recentPDB": {
+        "base_info": {
+            "mmcif_dir": os.path.join(PROTENIX_DIR, "mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                PROTENIX_DIR, "recentPDB_bioassembly"
+            ),
+            "indices_fpath": os.path.join(
+                PROTENIX_DIR, "indices/recentPDB_low_homology_maxtoken1536.csv"
+            ),
+            "pdb_list": os.path.join(
+                PROTENIX_DIR,
+                "indices/recentPDB_low_homology_maxtoken1024_sample384_pdb_id.txt",
+            ),
+            "max_n_token": GlobalConfigValue("test_max_n_token"),
+            "sort_by_n_token": False,
+            "group_by_pdb_id": True,
+            "find_eval_chain_interface": True,
+        },
+        **deepcopy(default_test_configs),
+    },
+    "protenix_posebusters": {
+        "base_info": {
+            "mmcif_dir": os.path.join(PROTENIX_DIR, "posebusters_mmcif"),
+            "bioassembly_dict_dir": os.path.join(
+                PROTENIX_DIR, "posebusters_bioassembly"
+            ),
+            "indices_fpath": os.path.join(
+                PROTENIX_DIR, "indices/posebusters_indices_mainchain_interface.csv"
+            ),
+            "pdb_list": "",
+            "find_pocket": True,
+            "find_all_pockets": False,
+            "max_n_token": GlobalConfigValue("test_max_n_token"),
+        },
+        **deepcopy(default_test_configs),
     },
     "recentPDB_1536_sample384_0925": {
         "base_info": {

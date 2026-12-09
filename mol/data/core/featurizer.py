@@ -29,6 +29,10 @@ from sklearn.neighbors import KDTree
 from mol.data.tools.rewrite_biotite import bond_rows
 from mol.data.constants import get_all_elems, STD_RESIDUES, STD_RESIDUES_WITH_GAP
 from mol.data.tokenizer import Token, TokenArray
+# Module level is safe: `mol.design.codebook` imports numpy only, and
+# `mol.design.__init__` pulls in nothing from `mol.data`. The lazy
+# imports elsewhere in mol/data guard `mol.design.blank`, which does.
+from mol.design.codebook import FAKE_ATOM_ANNOTATION
 from mol.data.utils import get_atom_level_token_mask, get_ligand_polymer_bond_mask
 from mol.utils.geometry import angle_3p, random_transform
 
@@ -579,6 +583,15 @@ class Featurizer(object):
         extra_features["is_rna"] = torch.from_numpy(
             self.cropped_atom_array.is_rna.astype(np.int64)
         )
+        # Codebook runs only. ATOM level, unlike `design_mask` above, because
+        # a parked slot is one atom inside a designed token and the MSE it
+        # reweights is per atom. Absent for the sequence head, which has no
+        # surplus slots at all -- `MSELoss` treats a missing mask as all-real.
+        if FAKE_ATOM_ANNOTATION in self.cropped_atom_array._annot:
+            extra_features[FAKE_ATOM_ANNOTATION] = torch.from_numpy(
+                getattr(self.cropped_atom_array,
+                        FAKE_ATOM_ANNOTATION).astype(np.int64)
+            )
         if "resolution" in self.cropped_atom_array._annot:
             extra_features["resolution"] = torch.Tensor(
                 [self.cropped_atom_array.resolution[0]]
