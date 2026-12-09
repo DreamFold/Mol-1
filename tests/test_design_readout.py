@@ -281,3 +281,84 @@ class TestParkedSlotStats(unittest.TestCase):
         out = codebook_recovery(*_batch(["SER"]))
         for key in out:
             self.assertIsNotNone(design_metric_name(key), key)
+
+
+class TestCountAndSplitDecomposition(unittest.TestCase):
+    """`misparked` counts only slots on CA or C. Once the model learns that
+    rule it reads ~0 while recovery sits far below 1, and nothing says why.
+
+    These two pairs say why. The invariant `n_real + on_N + on_O == 14`
+    means the TOTAL parked count fixes the residue's atom count -- its
+    group -- and the N/O split chooses within the group. Getting the total
+    wrong is unrecoverable; getting only the split wrong confuses residues
+    that share an atom count (ASP 2+4, LEU 4+2, MET 6+0 are all n_real=8).
+    """
+
+    def _get(self, out, key):
+        return float(out[f"{RECOVERY_PREFIX}{key}"])
+
+    def test_a_perfect_prediction_zeroes_both(self):
+        out = codebook_recovery(*_batch(["LEU", "GLY", "TRP", "SER"]))
+        self.assertAlmostEqual(self._get(out, "count_error"), 0.0, places=5)
+        self.assertAlmostEqual(self._get(out, "count_exact"), 1.0, places=5)
+        self.assertAlmostEqual(self._get(out, "split_error"), 0.0, places=5)
+        self.assertAlmostEqual(self._get(out, "split_exact"), 1.0, places=5)
+
+    def test_a_split_error_leaves_the_count_perfect(self):
+        # ASP(2+4) and LEU(4+2): same total, same group, different member.
+        out = codebook_recovery(*_batch(["LEU"], predicted=["ASP"]))
+        self.assertAlmostEqual(self._get(out, "count_exact"), 1.0, places=5)
+        self.assertAlmostEqual(self._get(out, "count_error"), 0.0, places=5)
+        self.assertAlmostEqual(self._get(out, "split_exact"), 0.0, places=5)
+        self.assertAlmostEqual(self._get(out, "split_error"), 2.0, places=5)
+        self.assertAlmostEqual(self._get(out, "recovery"), 0.0, places=5)
+        # ...and the old metric is blind to it, which is the whole point.
+        self.assertAlmostEqual(self._get(out, "misparked"), 0.0, places=5)
+
+    def test_a_count_error_is_unrecoverable_and_excludes_the_split(self):
+        # GLY(0+10) vs TRP(0+0): different group entirely.
+        out = codebook_recovery(*_batch(["GLY"], predicted=["TRP"]))
+        self.assertAlmostEqual(self._get(out, "count_error"), 10.0, places=5)
+        self.assertAlmostEqual(self._get(out, "count_exact"), 0.0, places=5)
+        # No residue had the right total, so a split accuracy would be an
+        # average over nothing. Absent, not zero and not nan.
+        self.assertNotIn(f"{RECOVERY_PREFIX}split_error", out)
+        self.assertNotIn(f"{RECOVERY_PREFIX}split_exact", out)
+
+    def test_count_exact_is_the_ceiling_on_recovery(self):
+        for truth, guess in (("LEU", "ASP"), ("GLY", "TRP"), ("SER", "SER"),
+                             ("MET", "ILE"), ("ARG", "PHE")):
+            out = codebook_recovery(*_batch([truth], predicted=[guess]))
+            self.assertLessEqual(self._get(out, "recovery"),
+                                 self._get(out, "count_exact") + 1e-6,
+                                 f"{truth}->{guess}")
+
+    def test_the_product_identity_holds(self):
+        # count_exact * split_exact == recovery. This is what makes the
+        # pair self-checking: if a future edit breaks the conditioning,
+        # the identity stops holding and this fails.
+        truth = ["LEU", "GLY", "TRP", "SER", "ASP", "MET", "ARG", "TYR"]
+        guess = ["ASP", "GLY", "TRP", "SER", "ASP", "ILE", "PHE", "TYR"]
+        out = codebook_recovery(*_batch(truth, predicted=guess))
+        self.assertAlmostEqual(
+            self._get(out, "count_exact") * self._get(out, "split_exact"),
+            self._get(out, "recovery"), places=5)
+
+    def test_a_slot_parked_nowhere_shows_up_only_in_the_count(self):
+        # The failure mode neither `misparked` nor the split can see: a
+        # surplus slot that lands near no backbone atom at all. It is not
+        # on CA or C, so `misparked` stays clean; it simply makes the
+        # codeword short.
+        coords, a2t, design, clone = _batch(["GLY"])        # GLY parks 10
+        coords = coords.clone()
+        coords[0, 4:, 2] += 50.0        # shove every surplus slot off in z
+        out = codebook_recovery(coords, a2t, design, clone)
+        self.assertAlmostEqual(self._get(out, "misparked"), 0.0, places=5)
+        self.assertAlmostEqual(self._get(out, "parked_frac"), 0.0, places=5)
+        self.assertAlmostEqual(self._get(out, "count_error"), 10.0, places=5)
+        self.assertAlmostEqual(self._get(out, "count_exact"), 0.0, places=5)
+
+    def test_an_inert_batch_adds_none_of_them(self):
+        coords, a2t, design, clone = _batch(["LEU"])
+        out = codebook_recovery(coords, a2t, torch.zeros_like(design), clone)
+        self.assertEqual(out, {})

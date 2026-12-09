@@ -1213,7 +1213,32 @@ class MSELoss(nn.Module):
             m = fake_atom_mask.to(weight.dtype)
             if weight.dim() > m.dim():
                 m = expand_at_dim(m, dim=-2, n=weight.size(-2))
-            weight = weight * ((1 - m) + m * self.fake_atom_weight)
+            multiplier = (1 - m) + m * self.fake_atom_weight
+            # Renormalise the multiplier to mean 1 over the counted atoms, so
+            # `fake_atom_weight` shifts emphasis BETWEEN atoms without
+            # changing the size of the MSE term as a whole.
+            #
+            # BoltzGen gets this for free: it divides by
+            # `sum(3 * align * fake_w * res_w * resolved)` so the factor
+            # appears top AND bottom and cancels (`diffusion.py:812-826`).
+            # Mol-1 cannot copy that denominator -- this class implements
+            # AF3 Formula 2-4, whose normaliser is the ATOM COUNT, and
+            # swapping it would rescale the MSE for every run ever trained,
+            # folding included, and break comparability with the released
+            # checkpoint. So the cancellation is applied to the multiplier
+            # instead, which reproduces BoltzGen's property and leaves AF3's
+            # formula intact.
+            #
+            # Without this, `fake_atom_weight=4` silently also inflates MSE
+            # against `smooth_lddt`, `distogram` and `bond` -- so a Mol-1
+            # `w` would not mean what the same `w` means in BoltzGen, and
+            # reading their settings across would mislead.
+            mask = coordinate_mask.to(weight.dtype)
+            if multiplier.dim() > mask.dim():
+                mask = expand_at_dim(mask, dim=-2, n=multiplier.size(-2))
+            scale = (multiplier * mask).sum(dim=-1, keepdim=True) / (
+                mask.sum(dim=-1, keepdim=True) + self.eps)
+            weight = weight * multiplier / (scale + self.eps)
 
         # Calculate MSE loss
         per_atom_se = ((pred_coordinate - true_coordinate_aligned) ** 2).sum(

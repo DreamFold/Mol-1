@@ -204,6 +204,20 @@ class MolTrainer(object):
             import wandb
 
             self.wandb = wandb
+            # The submit command, set by `scripts/submit_sft.py` into the
+            # spec's env. W&B's own "Command" field shows the WORKER's argv
+            # (`python -m mol.launch.sft ...`), which is a rendering of the
+            # run rather than a way to reproduce it -- it carries no xid, no
+            # worker count and no cluster target, and is not the thing
+            # anyone pastes into a shell. This is. Absent when the trainer
+            # was started by hand, in which case the key is simply not
+            # added rather than recorded as an empty string, so "launched
+            # by hand" and "launcher forgot to set it" stay distinguishable.
+            config = self.configs.to_dict()
+            command = os.environ.get("MOL_SUBMIT_COMMAND")
+            if command:
+                config["submit_command"] = command
+
             self.wandb.init(
                 project=self.configs.project,
                 name=self.run_name,
@@ -211,7 +225,7 @@ class MolTrainer(object):
                 # attributes (_fields, _locked, _sort_keys...) with the
                 # real config buried inside _fields as YAML strings,
                 # which makes the run config unreadable in the UI.
-                config=self.configs.to_dict(),
+                config=config,
                 id=self.configs.wandb_id or None,
                 # With a stable id from the launcher, a restarted run appends
                 # to one chart instead of starting a second one beside it.
@@ -301,7 +315,14 @@ class MolTrainer(object):
             # The design modules are trained from scratch, so they must
             # survive mark_only_lora_trainable's freeze. A frozen zero-init
             # channel is silent: it stays an exact no-op for ever.
-            lora.mark_only_lora_trainable(self.raw_model)
+            # Opt-in, codebook only. Under targets=attention the atom
+            # encoder's input projection is frozen, and it is the only thing
+            # that distinguishes one designed slot from another -- every
+            # other reference field is masked to a constant.
+            also = lora.DEFAULT_ALSO_TRAINABLE
+            if getattr(lora_cfg, "train_atom_inputs", False):
+                also = also + lora.ATOM_INPUT_TRAINABLE
+            lora.mark_only_lora_trainable(self.raw_model, also_trainable=also)
             self.print(str(self.lora_report))
             self.print(lora.trainable_parameter_summary(self.raw_model))
 

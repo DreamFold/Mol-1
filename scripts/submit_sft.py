@@ -123,6 +123,38 @@ def anyscale_spec(args: argparse.Namespace, spec, run_name: str):
     )
 
 
+#: Env var carrying the submit command to the worker, where `mol.runner.train`
+#: attaches it to the W&B run config.
+#:
+#: An env var and NOT a `--set` flag: the argv renderer rejects whitespace
+#: inside a rendered value (`dfutils.launch.cli.flag_argv`), and Mol-1's own
+#: parser zips argv into `--key value` pairs, so a command string passed as a
+#: flag would be silently truncated at its first space and every flag after it
+#: would mis-pair. The env path has no such ambiguity.
+SUBMIT_COMMAND_ENV: str = "MOL_SUBMIT_COMMAND"
+
+
+def submit_command(argv_in: Optional[list[str]], xid: str) -> str:
+    """The exact command that launched this run, as a re-runnable string.
+
+    Re-running it reproduces the run rather than merely resembling it, which
+    is the whole point: `--xid` is injected when it was not given, so the
+    replay lands on the same run folder and the same W&B run instead of
+    minting a fresh id. Without that the recorded command would silently
+    describe a *different* run every time it was used.
+
+    Paths are repo-relative so the string is copy-pasteable from the W&B UI
+    into a shell sitting in the repo root, which is where it would be used.
+    """
+    argv = list(sys.argv[1:] if argv_in is None else argv_in)
+    if "--xid" not in argv:
+        # Prepended, not appended, so it reads first -- and so it survives
+        # being truncated by a UI that elides long strings in the middle.
+        argv = ["--xid", xid] + argv
+    return " ".join(shlex.quote(token)
+                    for token in ["python3", "scripts/submit_sft.py", *argv])
+
+
 def main(argv_in: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser)
@@ -163,6 +195,11 @@ def main(argv_in: Optional[list[str]] = None) -> int:
     # run describe the run that is actually about to happen.
     spec, argv = build_spec(args)
 
+    # After build_spec, so the recorded command is the one that passed
+    # validation rather than one that might not have.
+    command = submit_command(argv_in, xid)
+    spec.env[SUBMIT_COMMAND_ENV] = command
+
     builder = ray_spec if args.target == "ray" else anyscale_spec
     job = builder(args, spec, run_name)
 
@@ -182,6 +219,7 @@ def main(argv_in: Optional[list[str]] = None) -> int:
         print("\nresume_from:\n  " + (resume or
               "nothing -- no checkpoint found for this run_name, so this "
               "starts from step 0"))
+        print("\nsubmit command (recorded to W&B):\n  " + command)
         print("\nentrypoint:\n  " + job.entrypoint)
         print("\ntrainer argv:\n  " + " ".join(argv))
         if args.target == "ray":

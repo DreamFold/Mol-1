@@ -436,3 +436,95 @@ class TestApplyLr:
         c = self._configs()
         apply_lr(c, 3e-4, keys=("lr", "no_such_block.lr"))
         assert "no_such_block" not in c.to_dict()
+
+
+class TestAtomInputProjection(unittest.TestCase):
+    """`lora.train_atom_inputs` -- the codebook's per-slot input map.
+
+    Under the codebook every reference field on a designed slot is masked
+    to a constant: `ref_pos` to the origin, `element` to carbon, `ref_mask`
+    to 1, `ref_charge` to 0. The only thing separating slot 0 from slot 13
+    is `ref_atom_name_chars`, and the projection that reads it --
+    `AtomAttentionEncoder.linear_no_bias_f` -- matches no attention glob, so
+    `targets=attention` leaves it frozen at weights pretrained on real PDB
+    atom names that have never included `DS00`.
+
+    These tests use the REAL `AtomAttentionEncoder`, not a toy with a
+    same-named attribute, because the whole point is that the constant and
+    the model agree. A toy would still pass if the module were renamed.
+    """
+
+    def _encoder_model(self):
+        from mol.model.modules.transformer import AtomAttentionEncoder
+
+        class Wrapped(nn.Module):
+            """Mirrors the real nesting: the encoder lives under the
+            diffusion module, and there is an attention block elsewhere for
+            `inject` to find -- `mark_only_lora_trainable` refuses to run
+            on a model with no adapters."""
+
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([_toy().blocks[0]])
+                self.atom_attention_encoder = AtomAttentionEncoder(
+                    has_coords=False, c_token=32, c_atom=16, c_atompair=4,
+                    c_s=32, c_z=16, n_blocks=1, n_heads=2,
+                    n_queries=4, n_keys=8)
+
+        torch.manual_seed(0)
+        return Wrapped()
+
+    def test_the_projection_the_constant_names_really_exists(self):
+        """If `linear_no_bias_f` is ever renamed, `also_trainable` would
+        warn into a log nobody reads and the run would silently be the
+        frozen one again."""
+        model = self._encoder_model()
+        self.assertTrue(hasattr(model.atom_attention_encoder,
+                                "linear_no_bias_f"))
+        matched = [n for n, _ in model.named_parameters()
+                   if any(e in n for e in lora.ATOM_INPUT_TRAINABLE)]
+        self.assertEqual(
+            matched, ["atom_attention_encoder.linear_no_bias_f.weight"],
+            f"the substring should match exactly the projection, got {matched}")
+
+    def test_it_is_frozen_by_default(self):
+        """The default must not change: in sequence mode designed residues
+        keep real atom names, so there is no unseen vocabulary to learn."""
+        model = self._encoder_model()
+        lora.inject(model)
+        lora.mark_only_lora_trainable(model)
+        self.assertFalse(
+            model.atom_attention_encoder.linear_no_bias_f.weight.requires_grad)
+
+    def test_opting_in_unfreezes_it(self):
+        model = self._encoder_model()
+        lora.inject(model)
+        lora.mark_only_lora_trainable(
+            model,
+            also_trainable=lora.DEFAULT_ALSO_TRAINABLE
+            + lora.ATOM_INPUT_TRAINABLE)
+        self.assertTrue(
+            model.atom_attention_encoder.linear_no_bias_f.weight.requires_grad)
+
+    def test_opting_in_unfreezes_nothing_else(self):
+        """The reason to prefer a named constant over a free-form glob: a
+        broad pattern that also caught `linear_no_bias_d` or the attention
+        projections would quietly turn this into a much larger finetune."""
+        model = self._encoder_model()
+        lora.inject(model)
+        base = {n for n, p in model.named_parameters() if p.requires_grad}
+        lora.mark_only_lora_trainable(model)
+        default = {n for n, p in model.named_parameters() if p.requires_grad}
+        lora.mark_only_lora_trainable(
+            model,
+            also_trainable=lora.DEFAULT_ALSO_TRAINABLE
+            + lora.ATOM_INPUT_TRAINABLE)
+        opted = {n for n, p in model.named_parameters() if p.requires_grad}
+        del base
+        self.assertEqual(
+            opted - default, {"atom_attention_encoder.linear_no_bias_f.weight"})
+
+    def test_the_knob_defaults_to_off_in_the_config(self):
+        from mol.config.base import basic_configs
+
+        self.assertIs(basic_configs["lora"]["train_atom_inputs"], False)

@@ -81,6 +81,10 @@ basic_configs = {
         "dropout": 0.0,
         "targets": "attention",  # "attention" | "attention+transitions"
         "lr": 3e-4,
+        # Codebook only: also train the atom-encoder input projection, which
+        # is the sole per-slot signal and is frozen under targets=attention.
+        # See lora.ATOM_INPUT_TRAINABLE.
+        "train_atom_inputs": False,
     },
     "load_params_only": True,
     "skip_load_step": False,
@@ -411,19 +415,12 @@ loss_configs = {
                 # bit-exact no-op. Affects the MSE term only, never the Kabsch
                 # alignment -- see MSELoss.forward.
                 #
-                # LEAVE AT 1.0. Raising it is counterproductive, and the
-                # reason is arithmetic rather than empirical. The model
-                # cannot tell a parked slot from a real one -- `n_real` is
-                # precisely the hidden variable the codebook encodes -- so a
-                # "park slot k" policy applies to both. For a slot with
-                # fake-probability p, parking beats not parking when
-                #     (1 - p) * d**2  <  p * w * d**2   <=>   p > 1 / (1 + w)
-                # At w=1 only slots with p > 0.5 park. At w=4 anything with
-                # p > 0.2 parks, and the mean fake rate over slots 4..13 is
-                # 5.8/10 = 0.58 -- so ALL ten park. Measured on xid 403/404:
-                # total parked slots went 6.5 -> 9.97 of 10 against a true
-                # 5.8-6.4, which collapses the real side chain onto the
-                # backbone and forces `undecodable` to exactly 1.000.
+                # LEAVE AT 1.0. A slot parks when p > 1 / (1 + w), so w=4
+                # parks all ten and `undecodable` pins at 1.000. Measured
+                # on xid 403/404, and again on 405 after the multiplier was
+                # renormalised -- which changes the loss SCALE and not the
+                # ratio, so it is not a lever here. work_plan.md Task 5d,
+                # Findings 2 and 5, carries the arithmetic and the curves.
                 "fake_atom_weight": 1.0,
                 "eps": 1e-6,
             },

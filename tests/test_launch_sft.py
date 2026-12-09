@@ -107,6 +107,31 @@ class TestValidators:
                 "design_sequence_head.enable": True, "load_strict": False,
                 "ema_decay": 0.999, "ema_mutable_param_keywords": ["lora_"]})
 
+    def test_training_the_atom_inputs_without_the_ema_keyword_is_refused(self):
+        """The codebook's opt-in projection. Caught at SUBMIT, because the
+        worker-side copy of this rule only fires after a cluster spin-up.
+
+        Worse than the head's version of this trap: the head is zero-init,
+        so a frozen EMA copy gives itself away as a flat ln(20); this
+        projection is pretrained, so its frozen copy just evaluates a bit
+        worse than it should with no value to notice."""
+        with pytest.raises(LaunchConfigError, match="linear_no_bias_f"):
+            sft.check_design_consistency({
+                "lora.enable": True, "lora.train_atom_inputs": True,
+                "load_strict": False, "ema_decay": 0.999,
+                "ema_mutable_param_keywords": ["lora_"]})
+
+    def test_naming_the_projection_in_the_ema_keywords_passes(self):
+        sft.check_design_consistency({
+            "lora.enable": True, "lora.train_atom_inputs": True,
+            "load_strict": False, "ema_decay": 0.999,
+            "ema_mutable_param_keywords": ["lora_", "linear_no_bias_f"]})
+
+    def test_leaving_the_knob_off_needs_no_extra_keyword(self):
+        sft.check_design_consistency({
+            "lora.enable": True, "load_strict": False, "ema_decay": 0.999,
+            "ema_mutable_param_keywords": ["lora_"]})
+
     def test_a_loss_weight_with_no_head_is_refused_at_submit(self):
         """
         mol.design.check_config raises on this too, but on the WORKER -- it
@@ -579,3 +604,101 @@ class TestCheckpointDefault:
             seen[key] = value           # argparse semantics: last wins
         assert seen["--load_checkpoint_path"] == config["resume_from"]
         assert seen["--load_params_only"] == "false"
+
+
+# --------------------------------------------------------------------------
+# the submit command recorded to W&B
+# --------------------------------------------------------------------------
+
+class TestSubmitCommandCapture:
+    """W&B's own "Command" field shows the worker's argv -- a rendering of
+    the run, not a way to re-run it. It carries no xid, no worker count and
+    no cluster target. These guard the string that does.
+
+    The property that matters is not "a command was recorded" but "the
+    recorded command reproduces THIS run". A string that replays into a
+    freshly minted xid would be worse than none: it would look like a
+    reproduction and quietly describe a different run.
+    """
+
+    ARGV = [
+        "--target", "ray", "--name", "demo", "--num-workers", "1",
+        "--set", "lr=3e-4", "--set", "data.design.loop_design=1.0",
+    ]
+
+    def test_it_injects_the_xid_so_a_replay_lands_on_the_same_run(self):
+        cmd = _load_submit().submit_command(self.ARGV, "00000415")
+        assert "--xid 00000415" in cmd
+
+    def test_an_explicit_xid_is_not_duplicated(self):
+        argv = ["--xid", "00000409", *self.ARGV]
+        cmd = _load_submit().submit_command(argv, "00000409")
+        assert cmd.count("--xid") == 1
+
+    def test_it_round_trips_through_the_real_parser(self):
+        # The strongest check available without a cluster: re-parse the
+        # recorded string and confirm it yields the same run identity and
+        # the same overrides. A command that cannot be parsed back is a
+        # decoration, not a reproduction.
+        import shlex
+        module = _load_submit()
+        cmd = module.submit_command(self.ARGV, "00000415")
+        tokens = shlex.split(cmd)
+        assert tokens[0] == "python3"
+        assert tokens[1].endswith("submit_sft.py")
+        parser = argparse.ArgumentParser()
+        module.add_common_args(parser)
+        parser.add_argument("--target")
+        parser.add_argument("--address")
+        parser.add_argument("--name", required=True)
+        parser.add_argument("--xid", default=None)
+        parser.add_argument("--max-failures", type=int, default=0)
+        parser.add_argument("--storage-path", default=None)
+        parser.add_argument("--smoke", action="store_true")
+        reparsed = parser.parse_args(tokens[2:])
+        assert reparsed.xid == "00000415"
+        assert reparsed.name == "demo"
+        assert "lr=3e-4" in reparsed.set
+        assert "data.design.loop_design=1.0" in reparsed.set
+
+    def test_a_value_containing_whitespace_survives_quoting(self):
+        # shlex.quote, not " ".join. An unquoted value with a space would
+        # re-parse as two tokens and silently mis-pair every flag after it
+        # -- the same class of bug the argv renderer's whitespace check
+        # exists to prevent.
+        import shlex
+        argv = ["--name", "demo", "--set", "note=two words"]
+        cmd = _load_submit().submit_command(argv, "00000001")
+        assert "note=two words" in shlex.split(cmd)
+
+    def test_the_env_var_is_the_transport_not_a_flag(self):
+        # If this ever became a --set flag, Mol-1's parser would truncate it
+        # at the first space. Pinning the mechanism, not just the value.
+        module = _load_submit()
+        assert module.SUBMIT_COMMAND_ENV == "MOL_SUBMIT_COMMAND"
+        source = (REPO / "scripts" / "submit_sft.py").read_text()
+        assert "spec.env[SUBMIT_COMMAND_ENV]" in source
+
+
+class TestTrainerReadsTheCommand:
+    """The trainer side: present when the launcher set it, absent -- not
+    empty -- when the trainer was started by hand."""
+
+    @staticmethod
+    def _source() -> str:
+        return (REPO / "mol" / "runner" / "train.py").read_text()
+
+    def test_the_trainer_reads_the_same_env_var(self):
+        module = _load_submit()
+        assert f'os.environ.get("{module.SUBMIT_COMMAND_ENV}")' in self._source()
+
+    def test_it_is_added_to_the_wandb_config(self):
+        src = self._source()
+        assert 'config["submit_command"] = command' in src
+        # ...and the config dict, not the raw to_dict(), is what init gets.
+        assert "config=config," in src
+
+    def test_an_absent_command_adds_no_key(self):
+        # `if command:` rather than an unconditional assignment, so a
+        # hand-started run is distinguishable from a launcher that forgot.
+        assert "if command:" in self._source()

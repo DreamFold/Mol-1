@@ -864,6 +864,11 @@ class Mol(nn.Module):
                 and ("interested_ligand_mask" in label_dict),
             )
             log_dict.update(permutation_log_dict)
+            # Same ordering rule as the training path: the pred has just
+            # been permuted to match the label, so this is the first point
+            # where the two are index-aligned.
+            log_dict.update(design_readout.maybe_design_rmsd(
+                pred_dict, input_feature_dict, label_dict))
             last_step_seconds = step_confidence
             time_tracker.update({"permutation": time.time() - last_step_seconds})
 
@@ -1040,6 +1045,14 @@ class Mol(nn.Module):
                 label_full_dict,
             )
             log_dict.update(perm_log_dict)
+
+            # AFTER the permutation, not beside the recovery call above.
+            # RMSD compares coordinates to coordinates, so it needs the
+            # label that has just been reordered to match the rollout;
+            # measured before this it would score a correct structure
+            # against a mislabelled one.
+            log_dict.update(design_readout.maybe_design_rmsd(
+                pred_dict, input_feature_dict, label_dict))
 
         # Confidence: use mini-rollout prediction, and detach token embeddings
         drop_embedding = (

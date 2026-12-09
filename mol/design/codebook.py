@@ -459,7 +459,7 @@ def mask_reference(atom_array, designed: np.ndarray, slot: np.ndarray,
     """Make every designed residue's INPUT identical across residue types.
 
     The target keeps the native side chain, so the input must not reveal it.
-    Three things are overwritten in place on the already-gathered array:
+    Four things are overwritten in place on the already-gathered array:
 
     * ``atom_name`` becomes :func:`slot_names` -- positional, so the slots
       stay distinguishable from each other (otherwise the 14 are permutation-
@@ -474,6 +474,14 @@ def mask_reference(atom_array, designed: np.ndarray, slot: np.ndarray,
       that value is and why.
     * ``element`` becomes carbon everywhere, so the element one-hot cannot
       count a residue's oxygens and nitrogens.
+    * ``ref_charge`` becomes 0 everywhere. The CCD gives a formal ``+1`` to
+      LYS ``NZ``, ARG ``NH2`` and HIS ``ND1``, and those sit at slots 8, 10
+      and 6 -- so an unmasked charge does not merely hint at the residue,
+      it NAMES it, for 3 of the 20. Measured on 6cde/7e8f/7m30/7mxd: 4-6
+      designed atoms per structure carried a ``+1``. This arrived late
+      because the sequence path trims to ``N CA C O CB``, which is neutral
+      for every residue type; the codebook keeps the whole side chain, and
+      the charge lives on the side chain.
 
     This is the Mol-1 equivalent of BoltzGen's ``BoltzMasker``, and it is the
     step `rilango/sft_bk` avoided by substituting UNK for the whole residue --
@@ -492,6 +500,11 @@ def mask_reference(atom_array, designed: np.ndarray, slot: np.ndarray,
         elements = np.asarray(atom_array.element).astype(object)
         elements[designed] = "C"
         atom_array.set_annotation("element", elements.astype("<U2"))
+
+    if "ref_charge" in categories:
+        charge = np.asarray(atom_array.ref_charge).copy()
+        charge[designed] = 0
+        atom_array.set_annotation("ref_charge", charge)
 
     if "ref_pos" in categories:
         reference = np.asarray(atom_array.ref_pos).copy()

@@ -36,7 +36,7 @@ plan can skip several expensive lessons:
 
 | Where | What it established |
 |---|---|
-| `Mol-1:rilango/sft_bk` | **Geometric codebook: DEAD** (settled 2026-12-09 by the fair test, Task 5d — the decode needs ~0.1 Å and the generator delivers ~1–3 Å. Was downgraded to "not fairly tested" on 2026-12-08, see Task 5b). Measured 28% sequence recovery lost and backbone 5× worse (6.24 Å vs 1.21 Å RMSD) — but the port replaced the native side chain with UNK's six generic atoms, and in BoltzGen's scheme the real side-chain atom count IS the primary identity signal, with the N/O parking only a tiebreak. The variant that was measured had deleted the signal the scheme runs on. |
+| `Mol-1:rilango/sft_bk` | **Geometric codebook: OUT OF BUDGET, not impossible** (Task 5d, 2026-12-09). The scheme was built properly and fails under a rank-16 LoRA at 300 steps — the model parks the right NUMBER of atoms but cannot choose N vs O. BoltzGen makes the identical scheme work by training a full model from scratch, so this is a capacity/data result, not a design flaw. An earlier precision argument in Task 5d was retracted. Measured 28% sequence recovery lost and backbone 5× worse (6.24 Å vs 1.21 Å RMSD) — but the port replaced the native side chain with UNK's six generic atoms, and in BoltzGen's scheme the real side-chain atom count IS the primary identity signal, with the N/O parking only a tiebreak. The variant that was measured had deleted the signal the scheme runs on. |
 | `Mol-1:rilango/mol1_gen` | **Two-stage design works structurally.** 5-atom identity-free designed residue, a separate sequence classifier head, LoRA by forward hooks, ProteinMPNN as a swappable stage 2. 4,132 lines, tested. |
 | `df-boltzgen:rilango/sft_mol-1 — dfnv/mol1gen/` | **Mol-1 generates backbones today with zero training**, by pinning part of the diffusion state (RePaint inpainting). Pinned CA RMSD 0.0000 Å, designed CAs 0.96–3.35 Å off native, 117 tests. |
 | `boltzgen:experimental/rlvr/` | A complete GRPO-over-diffusion RLVR stack — and a 682-line research review whose headline finding is quoted below. |
@@ -1386,21 +1386,36 @@ ARE in the diffusion target) and each sits at **0.000000 A** from its
 backbone atom. `fake_atom_mask` reaches the feature dict (312 of 756 design
 atoms). So the zero recovery in training is the model, not the instrument.
 
-### Finding 1 -- the decode needs ~0.1 A, the generator delivers ~1-3 A
+### Finding 1 -- RETRACTED. Precision is NOT the blocker.
 
-Jittering the label with isotropic Gaussian noise and re-decoding:
+*This section originally claimed the decode needs ~0.1 A while Mol-1
+delivers ~1-3 A, and concluded the codebook was outside the generator's
+precision envelope. That was wrong and is kept here, corrected, because the
+error is instructive.*
 
-| sigma (A) | 0.05 | 0.10 | 0.15 | 0.20 | 0.30 | 0.50 |
+The mistake was comparing two different quantities. The noise sweep that
+produced the 0.1 A figure applied **independent per-atom** noise, which is
+the worst case: it destroys the relative geometry between a parked slot and
+the backbone atom it is parked on. But the decode compares atoms only
+*within one residue*, so the error mode that actually dominates -- the whole
+residue sitting in the wrong place -- cancels out entirely:
+
+| sigma (A) | 0.1 | 0.2 | 0.5 | 1.0 | 2.0 | 3.0 |
 |---|---|---|---|---|---|---|
-| recovery | 1.000 | 0.969 | 0.476 | 0.172 | 0.025 | 0.015 |
+| recovery, independent per-atom noise | 0.978 | 0.184 | 0.015 | 0.014 | 0.014 | 0.014 |
+| recovery, rigid motion per residue | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** |
 
-Recovery dies between **0.10 and 0.15 A**. The arithmetic is forced: a
-parked slot must stay within `DECODE_THRESHOLD` 0.5 A of a backbone atom,
-noise moves BOTH, so the relative 3-D displacement is ~2.45*sigma -- and
-recovery needs all ~10 surplus slots right at once. Mol-1's measured
-designed-region accuracy is **0.96-3.35 A** (`dfnv/mol1gen`), six to twenty
-times outside the envelope. No amount of training closes that; it is a
-property of the encoding against this generator's precision.
+The 0.96-3.35 A figure from `dfnv/mol1gen` is global CA RMSD, which is
+mostly rigid displacement. It is not the quantity the decode is sensitive
+to, so the comparison was apples to oranges.
+
+The direct evidence was in our own logs. At step 0 of xid 403, before any
+training, slots within 0.5 A of a backbone atom already totalled
+`0.11 + 0.57 + 1.01 + 4.85 = 6.54` of 10. The model hits the tolerance on
+roughly two thirds of slots from the start.
+
+**What actually fails is the discrete choice of WHICH backbone atom** -- a
+classification problem, not a precision problem.
 
 ### Finding 2 -- `fake_atom_weight` above 1.0 is provably counterproductive
 
@@ -1462,19 +1477,124 @@ be decoded away without disagreeing with `codebook.decode_residue`, so it is
 exposed instead: `decoded_trp` and `target_trp` are now emitted beside it,
 and `decoded_trp >> target_trp` is the collapse signature.
 
+### Finding 4 -- BoltzGen's implementation, read line by line
+
+Checked after the above, to answer "then how does BoltzGen do it?". The
+answer is that **they do essentially the same thing, and the difference is
+training scale, not design.**
+
+| | BoltzGen | Mol-1 | same? |
+|---|---|---|---|
+| fake atoms take N's / O's exact coords | `featurizer.py:1092-1101` | `gather_indices` | **yes** |
+| decode threshold | 0.5 A (`res_from_atom14`) | 0.5 A | **yes** |
+| decode compares `coords[:4]` to `coords[4:]`, argmin, drop above threshold | `featurizer.py:1748-1751` | `readout.py` | **yes** |
+| codeword key | 4-tuple `(N, CA, C, O)` via `placement_count_to_token` | `(on_N, on_O)` plus an explicit CA/C veto | equivalent |
+| invalid counts | fall back to `UNK` | fall back to `-1` | equivalent |
+| `fake_atom_weight` default | **1.0** (`diffusion.py:708`) | **1.0** | **yes** |
+| `residue_type_weight` default | **0.0** | n/a | ships off |
+| `predict_res_type` | **False** in `design.yaml` | n/a | ships off |
+| design config actually used | `atom14: true`, `backbone_only: false`, no inverse folding | atom14 equivalent | **yes** |
+| MSE normaliser | `sum(3 * align * fake_w * res_w * resolved)` | `coordinate_mask.sum()` | **NO -- see below** |
+| training | full model, from scratch, full dataset | LoRA r16 attention-only, 300 steps, 8 structures | **NO** |
+
+So BoltzGen genuinely relies on the geometric decode -- `inverse_fold` is a
+*separate* pipeline (`inverse_fold.yaml`: `backbone_only: true,
+atom14: false`), not a fallback for this one. They also ship both of their
+sequence-side levers off, exactly as measured earlier.
+
+**The one implementation divergence worth fixing.** BoltzGen puts
+`fake_atom_weight` in both the numerator and the denominator, so raising it
+is a pure *relative* reweighting and the loss magnitude is unchanged. Mol-1
+divides by `coordinate_mask.sum()` -- the atom count -- so raising
+`fake_atom_weight` also inflates the MSE term against `smooth_lddt`,
+`distogram` and `bond`. Our `w=4` run was therefore not the same experiment
+BoltzGen's `w=4` would be. It does not rescue `w=4` (the break-even
+argument in Finding 2 is about the ratio, which both share) but it does mean
+Mol-1's knob is miscalibrated relative to the reference, and that should be
+corrected before anyone reads across from BoltzGen's settings.
+
+### Finding 5 -- the normaliser is fixed, and it does NOT rescue `w=4`
+
+Finding 4 predicted this; xid 405 measured it. The multiplier in
+`MSELoss.forward` is now renormalised to mean 1 over the counted atoms
+(`mol/model/loss.py:1212-1242`), which reproduces BoltzGen's property --
+`fake_atom_weight` reweights *between* atoms without changing the size of
+the MSE term -- while leaving AF3 Formula 2-4's atom-count denominator
+intact. Bit-exact at `w=1.0`; 5 new tests in
+`tests/test_design_fake_atom_weight.py`, the first `MSELoss` tests in the
+repo.
+
+xid 405 re-ran xid 403 **exactly** -- same flags, same seed 42, same
+`design_overfit` -- with the renormalised multiplier as the only
+difference:
+
+| step band | 403 parked | 405 parked | 403 undec | 405 undec | 403 mispk | 405 mispk |
+|---|---|---|---|---|---|---|
+| 0-15 | 6.54 | 6.55 | 0.576 | 0.569 | 0.158 | 0.159 |
+| 16-31 | 6.45 | 6.47 | 0.532 | 0.534 | 0.145 | 0.142 |
+| 32-47 | 6.36 | 6.35 | 0.535 | 0.517 | 0.149 | 0.147 |
+| 48-63 | 6.90 | 6.86 | 0.766 | 0.777 | 0.254 | 0.244 |
+| 64-79 | 8.24 | 8.28 | **0.975** | **0.986** | 0.392 | 0.401 |
+
+Indistinguishable on every design metric. What *did* move is the loss
+scale, and only the loss scale:
+
+```
+                     403       405
+mse_loss [0-15]    0.1123    0.1001    -11%
+smooth_lddt        0.3046    0.3049    unchanged
+distogram          0.9330    0.9324    unchanged
+```
+
+That is the fix working as specified, and it is now measured rather than
+argued. **It changes nothing about parking, for a reason worth stating so
+nobody retries it:** `scale` is reduced over the atom axis with
+`keepdim=True`, so it is one scalar per row, and dividing the multiplier by
+a scalar leaves the fake:real ratio at exactly `w:1`. Finding 2's
+break-even `p > 1/(1+w)` depends on nothing but that ratio. No normaliser
+can move it; only `w=1.0` can.
+
+Stopped at step 77 of 300 once the curves had converged -- the remaining
+220 steps would only redraw xid 403.
+
+**Beside it, xid 406 confirms the shared path is untouched** by any of this
+work. Sequence head, same 8 structures, `fake_atom_weight` at its 1.0
+default so the renormalisation is a no-op:
+
+```
+step      0      1     17     45     69
+loss   2.9957 2.9957 2.9704 2.8894 2.6818
+```
+
+The `ln(20) = 2.9957` canary fires exactly at step 0, leaves it, and falls;
+inert `full_fold`/`loop_fold` batches read exactly 0.0000, so the Task 5a
+contract still holds.
+
 ### Verdict
 
-Task 5b was right that `sft_bk` had not tested BoltzGen's scheme. The scheme
-has now been tested, with the side chain kept, the reference masked, and the
-parked slots in the loss. It fails for a reason `sft_bk` could not have
-shown: **the decode tolerance is roughly an order of magnitude tighter than
-the generator's accuracy on designed regions.** That is not a training
-budget problem and not a hyperparameter problem.
+Task 5b was right that `sft_bk` had not tested BoltzGen's scheme, and the
+scheme has now been built properly -- side chain kept, reference masked,
+parked slots in the loss, decode verified against ground truth at
+recovery 1.000.
 
-Moving the compute to the sequence head, which grades the letter and the
-place in separate currencies and has no precision threshold at all.
+**The honest verdict is narrower than the one first written here.** What is
+established is that the codebook does not come up under *our* budget: a
+rank-16 attention-only LoRA, 300 steps, 8 structures. What is NOT
+established is that it cannot work, because BoltzGen demonstrably makes the
+identical scheme work by training a full model from scratch on a full
+dataset. The failure we measured is a **classification** failure -- the
+model parks the right NUMBER of atoms almost immediately but cannot choose
+between N and O -- and choosing between two discrete options is exactly what
+more capacity and more data buy.
 
-Cost of the whole test: 4 runs, ~9 GPU-h on spot L4.
+Recommendation is unchanged, but for a different reason: spend the compute
+on the sequence head, because it reaches the same objective at a budget we
+have, not because the codebook is impossible. If the codebook is ever
+revisited it needs full fine-tuning, not LoRA. The normaliser Finding 4
+asked for is now fixed and verified (Finding 5), so that is no longer a
+prerequisite -- and it is not a lever on the result either.
+
+Cost of the whole test: 6 runs, ~11 GPU-h on spot L4.
 
 
 

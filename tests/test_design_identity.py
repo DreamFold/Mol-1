@@ -167,3 +167,51 @@ class TestMutualExclusion(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAtomInputEmaGuard(unittest.TestCase):
+    """`lora.train_atom_inputs` must bring the EMA keyword with it.
+
+    LoRA trap 4, and this instance is worse than the others. The design
+    head and the channels are ZERO-initialised, so a frozen EMA copy emits
+    nothing and `sequence_loss` pinned at ln(20) eventually gives it away.
+    `linear_no_bias_f` is PRETRAINED: its frozen copy is a perfectly
+    plausible projection, evaluation would look merely mediocre, and there
+    is no canary value to notice.
+    """
+
+    BASE = {
+        "data": {"design": {"enable": True, "identity": "codebook"}},
+        "design_sequence_head": {"enable": False},
+        "design_mask_channel": {"enable": True},
+        "loss": {"weight": {"design_sequence": 0.0}},
+        "load_strict": False,
+        "ema_decay": 0.999,
+    }
+
+    def _configs(self, train_atom_inputs, keywords):
+        import copy
+        cfg = copy.deepcopy(self.BASE)
+        cfg["lora"] = {"enable": True, "train_atom_inputs": train_atom_inputs}
+        cfg["ema_mutable_param_keywords"] = keywords
+        return cfg
+
+    def test_opting_in_without_the_keyword_is_refused(self):
+        from mol.design import check_config, DesignConfigError
+
+        with self.assertRaises(DesignConfigError) as ctx:
+            check_config(self._configs(
+                True, ["lora_", "design_mask_channel"]))
+        self.assertIn("linear_no_bias_f", str(ctx.exception))
+
+    def test_opting_in_with_the_keyword_passes(self):
+        from mol.design import check_config
+
+        check_config(self._configs(
+            True, ["lora_", "design_mask_channel", "linear_no_bias_f"]))
+
+    def test_leaving_it_off_needs_no_keyword(self):
+        """The default must not become harder to configure."""
+        from mol.design import check_config
+
+        check_config(self._configs(False, ["lora_", "design_mask_channel"]))

@@ -553,3 +553,133 @@ class TestMaskReference(unittest.TestCase):
         with self.assertRaises(KeyError) as ctx:
             cb.mask_reference(out, designed, slot, {"N": (1.0, 2.0, 3.0)})
         self.assertIn("CA", str(ctx.exception))
+
+
+class TestNothingReachesTheModelThatNamesTheResidue(unittest.TestCase):
+    """The masking contract, stated over EVERY per-atom input, not a list.
+
+    `mask_reference` grew one overwrite at a time -- `atom_name`, then
+    `element`, then `ref_pos` -- and `ref_charge` was simply never added.
+    The CCD gives LYS `NZ`, ARG `NH2` and HIS `ND1` a formal `+1`, and
+    those land on slots 8, 10 and 6, so three of the twenty residues were
+    literally labelled in the input. It survived review because the
+    docstring that cleared charge was measured on the SEQUENCE path, which
+    trims to `N CA C O CB` -- neutral in every residue type. The codebook
+    keeps the side chain, and the charge lives on the side chain.
+
+    So these tests do not enumerate the four fields that are masked today.
+    They enumerate the fields Mol-1's featuriser READS and require
+    uniformity across residue types, which is the property that actually
+    matters and which a fifth unmasked annotation would also break.
+    """
+
+    #: Everything `Featurizer` turns into a per-atom model input
+    #: (`mol/data/core/featurizer.py:444-466`). `ref_space_uid` is
+    #: deliberately absent: it identifies the residue INSTANCE, is constant
+    #: within a residue and varies between them by position in the chain,
+    #: never by residue type.
+    FEATURISED = ("ref_pos", "ref_mask", "element", "ref_charge", "atom_name")
+
+    #: One per real-charge case plus the extremes of `n_real`: GLY parks ten
+    #: slots and TRP parks none.
+    RESIDUES = ("GLY", "SER", "LEU", "LYS", "ARG", "HIS", "TYR", "TRP")
+
+    def _designed(self, res_name):
+        """One designed residue, built from the REAL CCD so the charges,
+        elements and atom names are the ones production actually sees."""
+        from biotite.structure import array as bt_array, Atom
+        from mol.data.core.ccd import get_component_atom_array
+
+        comp = get_component_atom_array(res_name)
+        names = [str(n) for n in comp.atom_name]
+        elements = [str(e) for e in comp.element]
+        charges = [int(c) for c in comp.charge]
+        keep = [i for i, (n, e) in enumerate(zip(names, elements))
+                if e != "H" and n not in cb.EXCLUDED_ATOMS]
+
+        arr = bt_array([
+            Atom([float(i), 0.0, 0.0], atom_name=names[j], res_name=res_name,
+                 res_id=1, chain_id="A", element=elements[j])
+            for i, j in enumerate(keep)])
+        arr.set_annotation("ref_pos", np.arange(
+            len(keep) * 3, dtype=np.float32).reshape(-1, 3) + 100.0)
+        arr.set_annotation("ref_charge",
+                           np.array([charges[j] for j in keep], dtype=np.int64))
+        arr.set_annotation("ref_mask", np.ones(len(keep), dtype=np.int64))
+
+        gather = cb.gather_indices(list(range(len(keep))),
+                                   [names[j] for j in keep], res_name)
+        out = cb.apply_gather(arr, gather)
+        cb.mask_reference(out, np.ones(len(out), dtype=bool),
+                          np.arange(len(out)), None)
+        return out
+
+    def test_the_fixture_really_does_carry_the_charges(self):
+        """Guard the test itself. If the CCD ever stops reporting formal
+        charges this class would pass against a mask_reference that does
+        nothing, so assert the leak exists BEFORE masking."""
+        from biotite.structure import array as bt_array, Atom
+        from mol.data.core.ccd import get_component_atom_array
+
+        charged = {}
+        for res_name in ("LYS", "ARG", "HIS"):
+            comp = get_component_atom_array(res_name)
+            names = [str(n) for n in comp.atom_name]
+            elements = [str(e) for e in comp.element]
+            keep = [i for i, (n, e) in enumerate(zip(names, elements))
+                    if e != "H" and n not in cb.EXCLUDED_ATOMS]
+            nz = [names[i] for i in keep if int(comp.charge[i]) != 0]
+            charged[res_name] = nz
+            self.assertTrue(nz, f"{res_name} should carry a formal charge")
+        self.assertEqual(charged["LYS"], ["NZ"])
+
+    def test_no_featurised_annotation_varies_with_the_residue(self):
+        """THE invariant. Two designed residues of different types must be
+        byte-identical in everything the model is shown."""
+        masked = {r: self._designed(r) for r in self.RESIDUES}
+        first = self.RESIDUES[0]
+        for field in self.FEATURISED:
+            reference = np.asarray(masked[first].get_annotation(field))
+            for other in self.RESIDUES[1:]:
+                value = np.asarray(masked[other].get_annotation(field))
+                self.assertTrue(
+                    np.array_equal(reference, value),
+                    f"{field} differs between {first} and {other}:\n"
+                    f"  {first}: {reference}\n  {other}: {value}")
+
+    def test_ref_charge_is_zero_on_every_designed_slot(self):
+        for res_name in self.RESIDUES:
+            charge = np.asarray(self._designed(res_name).ref_charge)
+            self.assertEqual(len(charge), cb.N_SLOTS, res_name)
+            self.assertTrue((charge == 0).all(),
+                            f"{res_name} leaks a charge: {charge}")
+
+    def test_an_undesignated_residue_keeps_its_charge(self):
+        """The mask must not reach the framework. A real LYS elsewhere in
+        the chain is an INPUT the model is entitled to, and zeroing it would
+        quietly change ordinary folding."""
+        from biotite.structure import array as bt_array, Atom
+
+        arr = bt_array([
+            Atom([float(i), 0.0, 0.0], atom_name=nm, res_name="LYS",
+                 res_id=1, chain_id="A", element="C")
+            for i, nm in enumerate(["N", "CA", "C", "O", "CB"])])
+        arr.set_annotation("ref_charge", np.array([0, 0, 0, 0, 7],
+                                                  dtype=np.int64))
+        arr.set_annotation("ref_pos", np.zeros((5, 3), dtype=np.float32))
+        designed = np.zeros(5, dtype=bool)
+        designed[:2] = True
+        cb.mask_reference(arr, designed, np.arange(5), None)
+        self.assertEqual(int(np.asarray(arr.ref_charge)[4]), 7)
+
+    def test_a_missing_ref_charge_annotation_is_not_an_error(self):
+        """Old pickles predate the annotation; masking must skip, not raise."""
+        from biotite.structure import array as bt_array, Atom
+
+        arr = bt_array([
+            Atom([0.0, 0.0, 0.0], atom_name="N", res_name="GLY",
+                 res_id=1, chain_id="A", element="N")])
+        self.assertNotIn("ref_charge", arr.get_annotation_categories())
+        cb.mask_reference(arr, np.ones(1, dtype=bool), np.zeros(1, dtype=int),
+                          None)
+        self.assertEqual(str(np.asarray(arr.element)[0]), "C")

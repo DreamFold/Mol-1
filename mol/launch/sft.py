@@ -109,6 +109,7 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     head, lora = on("design_sequence_head.enable"), on("lora.enable")
     mask_channel = on("design_mask_channel.enable")
     epitope = on("design_epitope_channel.enable")
+    atom_inputs = on("lora.train_atom_inputs")
 
     # A loss term with nothing to produce its input. mol.design.check_config
     # raises on this too, but only on the worker -- which has now cost two
@@ -180,7 +181,14 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
             name for name, enabled in (("lora_", lora),
                                        ("design_sequence_head", head),
                                        ("design_mask_channel", mask_channel),
-                                       ("design_epitope_channel", epitope))
+                                       ("design_epitope_channel", epitope),
+                                       # Pretrained, unlike the three above:
+                                       # its frozen EMA copy is a plausible
+                                       # projection rather than an obvious
+                                       # no-op, so there is no canary value
+                                       # to notice it by.
+                                       ("linear_no_bias_f",
+                                        lora and atom_inputs))
             if enabled and not any(str(k) in name or name in str(k)
                                    for k in keywords)
         ]

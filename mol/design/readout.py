@@ -32,8 +32,14 @@ from typing import Any, Mapping, Optional
 import torch
 
 from mol.design import codebook
+from mol.metrics.rmsd import partially_aligned_rmsd
 
-__all__ = ["RECOVERY_PREFIX", "codebook_recovery"]
+__all__ = [
+    "RECOVERY_PREFIX",
+    "codebook_recovery",
+    "design_rmsd",
+    "maybe_design_rmsd",
+]
 
 #: Namespace for every key this module emits. `mol.runner.train` maps it to
 #: the `design/` W&B section, the same one the sequence head's recovery
@@ -75,6 +81,22 @@ def codebook_recovery(
     atom), ``target_on_{n,o}`` (what the codeword asked for),
     ``misparked`` (share of surplus slots on CA or C, which the convention
     forbids outright) and ``parked_frac``.
+
+    And the decomposition of the remaining miss, which ``misparked`` cannot
+    see because it counts only the forbidden placements:
+
+    ``count_error`` / ``count_exact``
+        error in the TOTAL parked count, which fixes the residue's atom
+        count and so its group. ``count_exact`` is the ceiling on
+        ``recovery`` -- read recovery against it, not against 1.0.
+    ``split_error`` / ``split_exact``
+        error in the N-vs-O division, among residues whose total is already
+        right. Conditioned deliberately, so that
+        ``count_exact * split_exact`` ~= ``recovery``.
+
+    A slot that parks nowhere at all is counted by neither ``misparked``
+    nor the split, only by the count -- which is the failure mode that was
+    invisible before these existed.
 
     Returns an empty dict when nothing was designed, so an inert batch adds
     no keys rather than a misleading zero.
@@ -179,6 +201,52 @@ def codebook_recovery(
     stats[f"{RECOVERY_PREFIX}target_on_n"] = want[:, 0].float().mean()
     stats[f"{RECOVERY_PREFIX}target_on_o"] = want[:, 1].float().mean()
 
+    # Decompose the miss. `misparked` only catches slots on CA or C, which
+    # the code forbids outright; once the model learns that rule it goes to
+    # zero and stops being informative, while recovery can still sit far
+    # below 1. The two errors it never saw are these.
+    #
+    # The invariant is `n_real + on_N + on_O == 14`, so the TOTAL parked
+    # count alone fixes the residue's atom count -- i.e. which group of
+    # residues it can be -- and the N/O split only chooses within that
+    # group. The two failures are therefore not interchangeable:
+    #
+    #   count wrong  -> wrong group entirely (14 real atoms is TRP, 8 is
+    #                   LEU/ASP/MET/...), and no split can recover it
+    #   split wrong  -> right group, wrong member: LEU is 8+4+2, ASP 8+2+4
+    #                   and MET 8+6+0, identical totals, different splits
+    #
+    # Each is reported twice, graded and exact, the same pairing
+    # `misparked`/`undecodable` already uses: the graded one moves while
+    # the exact one is still pinned, so it says which way the model is
+    # heading before recovery does.
+    pred_n = counts_f[..., 0]                               # [S, T_graded]
+    pred_o = counts_f[..., 3]
+    tgt_n = want[:, 0].to(pred_n.dtype)                     # [T_graded]
+    tgt_o = want[:, 1].to(pred_n.dtype)
+
+    count_err = ((pred_n + pred_o) - (tgt_n + tgt_o)).abs()
+    count_ok = count_err == 0
+    stats[f"{RECOVERY_PREFIX}count_error"] = count_err.mean()
+    # The CEILING on recovery: a residue whose total is wrong cannot decode
+    # correctly whatever its split does. Read recovery against this, not
+    # against 1.0.
+    stats[f"{RECOVERY_PREFIX}count_exact"] = count_ok.to(pred_n.dtype).mean()
+
+    # Conditioned on the total being right, because that is what makes it a
+    # decomposition rather than a second view of the same error -- and it
+    # is the only way `count_exact * split_exact ~= recovery` holds, which
+    # is the identity that makes the pair self-checking.
+    split_err = (pred_n - tgt_n).abs()
+    if bool(count_ok.any()):
+        graded = split_err[count_ok]
+        stats[f"{RECOVERY_PREFIX}split_error"] = graded.mean()
+        stats[f"{RECOVERY_PREFIX}split_exact"] = (
+            graded == 0).to(pred_n.dtype).mean()
+    # else: omitted rather than reported as 0 or nan. "No residue had the
+    # right atom count" is not a split accuracy of zero, and a nan would
+    # poison the running mean for the whole run.
+
     # The degeneracy gauge described at the `(0, 0)` comment above. When
     # `decoded_trp` runs far above `target_trp` the decode has collapsed and
     # every other number in this dict should be read with that in mind.
@@ -228,4 +296,247 @@ def maybe_codebook_recovery(
             atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
             design_mask=input_feature_dict["design_mask"],
             restype_clone=input_feature_dict["restype_clone"],
+        )
+
+
+def design_rmsd(
+    pred_coords: torch.Tensor,
+    true_coords: torch.Tensor,
+    coordinate_mask: torch.Tensor,
+    atom_to_token_idx: torch.Tensor,
+    design_mask: torch.Tensor,
+    rep_atom_mask: Optional[torch.Tensor] = None,
+    fake_atom_mask: Optional[torch.Tensor] = None,
+) -> dict[str, torch.Tensor]:
+    """Designed-region RMSD over REAL atoms, measured in the framework's frame.
+
+    THE ALIGNMENT IS THE WHOLE POINT
+    --------------------------------
+    A diffusion sample comes out in an arbitrary global frame, so a raw
+    coordinate difference is meaningless. Aligning on *everything* is also
+    wrong: the designed loops would then pull the superposition toward
+    themselves and a badly placed loop would partly hide its own error by
+    dragging the framework off. So the superposition is fitted on the
+    NON-designed resolved atoms only -- framework, antigen, context -- and
+    the designed atoms are then scored in that frame, untouched by the fit.
+
+    That makes the number answer the question a reader actually has: *given
+    that the scaffold is where it belongs, how far off are the invented
+    loops?* It is the same split `partially_aligned_rmsd` already exists
+    for, so one call yields both halves and the two cannot disagree about
+    which transform they used.
+
+    WHAT EACH KEY MEANS
+    -------------------
+    ``rmsd_designed``
+        All-atom RMSD over the designed residues' REAL atoms. Parked slots
+        are excluded via ``fake_atom_mask`` -- see below, this is the one
+        subtlety in the whole metric.
+    ``rmsd_designed_ca``
+        The headline, and the one Stage 1a's criterion is written against.
+        `distogram_rep_atom_mask` selects one atom per token, and for a
+        designed token that atom is slot DS01 = CA -- always a real atom,
+        so the fake-atom exclusion is a no-op here and this number was
+        never at risk.
+    ``rmsd_context``
+        RMSD of the atoms the fit was made on. A sanity rail, not a
+        result: if this is large the superposition failed and the two
+        numbers above describe nothing.
+    ``n_designed_atoms``
+        How many REAL atoms the designed numbers were averaged over.
+        Without it an RMSD computed over three atoms is indistinguishable
+        from one computed over three hundred -- and under the codebook it
+        also says how much of the 14-slot layout was genuine.
+
+    WHY PARKED SLOTS ARE EXCLUDED
+    -----------------------------
+    Under the codebook every designed residue is padded to ``N_SLOTS`` 14,
+    and up to 10 of those slots are duplicates whose ground-truth
+    coordinate IS the host N or O atom. Scoring them would make this
+    number part structure accuracy and part "did the surplus slots land on
+    their hosts" -- the codebook's own objective. A run that designed
+    nothing but parked perfectly would then post a falling RMSD, which is
+    precisely the failure xid 405/406/409 exhibit and precisely what this
+    metric exists to detect.
+
+    The parking behaviour is not lost: `codebook_recovery` already reports
+    it directly and in graded form as ``parked_frac`` and ``misparked``.
+    Keeping the two apart is what lets them be read against each other.
+
+    This also matches the reference implementation. BoltzGen excludes fake
+    atoms from its design metrics with ``~fake_atom_mask.bool()`` on both
+    native and sample (``model/validation/design.py``), while touching them
+    in exactly one loss term (the MSE). Mol-1 now does the same.
+
+    Args:
+        pred_coords: ``[..., N_atom, 3]`` predicted coordinates. A leading
+            sample dimension is averaged over.
+        true_coords: ``[..., N_atom, 3]`` ground truth, already permuted to
+            match ``pred_coords`` -- see the call-site note in
+            `maybe_design_rmsd`.
+        coordinate_mask: ``[..., N_atom]``, true where the atom was
+            actually deposited. Unresolved atoms carry arbitrary values and
+            would otherwise dominate the mean.
+        atom_to_token_idx: ``[N_atom]`` token index per atom.
+        design_mask: ``[N_token]``, true where the token was designed.
+        rep_atom_mask: ``[N_atom]`` one representative atom per token.
+            Optional; without it ``rmsd_designed_ca`` is simply not
+            emitted rather than silently falling back to all atoms.
+        fake_atom_mask: ``[N_atom]``, true on the codebook's parked slots.
+            Absent on a sequence-head run, where every atom is real and
+            this is correctly a no-op.
+
+    Returns an empty dict when nothing was designed, when nothing survives
+    the resolved mask, or when fewer than three atoms are left to fit on --
+    an inert batch adds no keys rather than a misleading zero or a nan.
+    """
+    design_mask = design_mask.reshape(-1).bool()
+    if not bool(design_mask.any()):
+        return {}
+
+    atom_to_token_idx = atom_to_token_idx.reshape(-1).long()
+    n_atom = atom_to_token_idx.shape[0]
+
+    # float32, ALWAYS. The Kabsch fit inside `partially_aligned_rmsd` runs
+    # an SVD, and `linalg_svd` has no bf16 or fp16 kernel on either CPU or
+    # CUDA -- under `--dtype bf16` this raised
+    # `"svd_cuda_gesvdjBatched" not implemented for 'BFloat16'` and took
+    # the whole run down on the first step (xid 412). `mol/model/loss.py`
+    # :1145 carries the same workaround for the same SVD, with the same
+    # comment. Free here: this is a no-grad metric over a few thousand
+    # atoms, and a Kabsch wants the precision anyway.
+    pred = pred_coords.reshape(-1, n_atom, 3).to(torch.float32)
+    true = true_coords.reshape(-1, n_atom, 3).to(torch.float32)
+    # The label is one structure; the rollout may be several samples of it.
+    # Expanding rather than requiring equal leading dims keeps this working
+    # on both the training path (N_sample_mini_rollout) and the eval path
+    # (a single sample), without the caller having to know which it is.
+    if true.shape[0] != pred.shape[0]:
+        if true.shape[0] != 1:
+            return {}
+        true = true.expand_as(pred)
+
+    resolved = coordinate_mask.reshape(-1, n_atom).to(torch.bool)
+    if resolved.shape[0] != pred.shape[0]:
+        resolved = resolved[:1].expand(pred.shape[0], -1)
+
+    # Parked slots are duplicates of their host atom, so scoring them
+    # would measure the codebook's objective rather than the structure.
+    # Folding the exclusion into `resolved` does the whole job in one
+    # place: `partially_aligned_rmsd` derives its unaligned set as
+    # `atom_mask * (1 - align_mask)`, so a fake atom dropped here is
+    # dropped from the designed number, from the atom count and from the
+    # fit, with no way for the three to disagree about which atoms they
+    # used. The fit is unaffected in practice -- a fake atom only ever
+    # sits on a designed residue, which is already outside the fit.
+    if fake_atom_mask is not None:
+        resolved = resolved & ~fake_atom_mask.reshape(-1).to(torch.bool)
+
+    atom_is_design = design_mask[atom_to_token_idx]            # [N_atom]
+    designed = resolved & atom_is_design
+    context = resolved & ~atom_is_design
+
+    # Kabsch needs three non-collinear points, and a per-sample count is
+    # what matters -- a batch-wide `any()` would let one empty sample emit
+    # a nan that then poisons the mean.
+    if int(designed.sum(-1).min()) == 0 or int(context.sum(-1).min()) < 3:
+        return {}
+
+    # reduce=False keeps the per-sample vector so the mean below is over
+    # samples, matching how every other readout metric is reduced.
+    # Autocast would re-cast the operands back to bf16 inside the SVD and
+    # undo the conversion above, so disabling it is part of the same fix
+    # rather than belt-and-braces. A no-op when autocast is not active.
+    #
+    # Keyed on the tensor's own device, where `loss.py:1146` hardcodes
+    # "cuda". `torch.amp.autocast` is per-device-type, so the hardcoded
+    # form is inert under a CPU autocast -- and this metric is reachable
+    # on CPU from the eval path and from every test in this file. The
+    # deviation is deliberate; `test_it_runs_under_an_active_autocast`
+    # fails without it.
+    with torch.amp.autocast(pred.device.type, enabled=False):
+        rmsd_context, rmsd_designed, transformed, _, _ = partially_aligned_rmsd(
+            pred_pose=pred,
+            true_pose=true,
+            align_mask=context.to(pred.dtype),
+            atom_mask=resolved.to(pred.dtype),
+            reduce=False,
+        )
+
+    stats = {
+        f"{RECOVERY_PREFIX}rmsd_designed": rmsd_designed.mean(),
+        f"{RECOVERY_PREFIX}rmsd_context": rmsd_context.mean(),
+        f"{RECOVERY_PREFIX}n_designed_atoms": torch.as_tensor(
+            float(int(designed.sum(-1).to(torch.float).mean())),
+            device=pred.device,
+        ),
+    }
+
+    if rep_atom_mask is not None:
+        # Same transform, narrower selection -- NOT a second alignment.
+        # Re-fitting on the CA subset would answer a different question and
+        # the two numbers could then disagree about the frame.
+        rep = rep_atom_mask.reshape(-1).to(torch.bool)
+        ca = designed & rep
+        if int(ca.sum(-1).min()) > 0:
+            err = torch.square(transformed - true).sum(dim=-1)  # [S, N_atom]
+            ca_f = ca.to(err.dtype)
+            stats[f"{RECOVERY_PREFIX}rmsd_designed_ca"] = (
+                ((err * ca_f).sum(-1) / ca_f.sum(-1)).sqrt().mean()
+            )
+
+    return stats
+
+
+def maybe_design_rmsd(
+    pred_dict: Mapping[str, Any],
+    input_feature_dict: Mapping[str, Any],
+    label_dict: Optional[Mapping[str, Any]],
+) -> dict[str, torch.Tensor]:
+    """`design_rmsd` when a design mask and a ground truth are both in scope.
+
+    Deliberately NOT gated on the design mechanism, unlike
+    `maybe_codebook_recovery`. Recovery has to be decoded from coordinates
+    and so is codebook-only; designed-region RMSD is the Stage 1a criterion
+    for *either* mechanism, and gating it would mean the sequence-head and
+    codebook arms could not be compared on the one chart that matters.
+
+    CALL IT AFTER THE PERMUTATION, NOT BEFORE
+    -----------------------------------------
+    Symmetric permutation reorders chains and atoms so the label matches
+    the prediction. Called before it, this would score a correct structure
+    against a mislabelled one and report a large RMSD for a model that is
+    right -- the failure would look like a model that cannot fold.
+    `maybe_codebook_recovery` sits before the permutation only because it
+    reads `restype_clone`, which permutation does not touch.
+    """
+    if label_dict is None:
+        return {}
+    for key in ("design_mask", "atom_to_token_idx"):
+        if key not in input_feature_dict:
+            return {}
+    if "coordinate" not in label_dict or "coordinate_mask" not in label_dict:
+        return {}
+
+    # Same source as recovery, and for the same reason: the mini-rollout is
+    # a real reverse-diffusion sample, whereas `coordinate` on the training
+    # path is one denoising step from a random noise level and would make
+    # this a function of the noise draw rather than of the model.
+    coords: Optional[torch.Tensor] = pred_dict.get("coordinate_mini")
+    if coords is None:
+        coords = pred_dict.get("coordinate")
+    if coords is None:
+        return {}
+
+    with torch.no_grad():
+        return design_rmsd(
+            pred_coords=coords,
+            true_coords=label_dict["coordinate"],
+            coordinate_mask=label_dict["coordinate_mask"],
+            atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
+            design_mask=input_feature_dict["design_mask"],
+            rep_atom_mask=input_feature_dict.get("distogram_rep_atom_mask"),
+            # `.get`, not `[...]`: present on codebook runs only. A
+            # sequence-head run has no parked slots and passes None.
+            fake_atom_mask=input_feature_dict.get("fake_atom_mask"),
         )

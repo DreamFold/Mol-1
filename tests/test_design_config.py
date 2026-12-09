@@ -323,9 +323,14 @@ class TestWandbConfigIsReadable:
     """
 
     def test_to_dict_is_what_gets_logged(self):
+        # The call is now two statements rather than one -- the dict is
+        # built, `submit_command` is added to it, and the result is passed
+        # -- so this asserts the assignment and the hand-off separately.
+        # The guard is unchanged: to_dict(), never vars().
         source = (pathlib.Path(__file__).resolve().parents[1]
                   / "mol" / "runner" / "train.py").read_text()
-        assert "config=self.configs.to_dict()" in source
+        assert "config = self.configs.to_dict()" in source
+        assert "config=config," in source
         assert "config=vars(self.configs)" not in source
 
     def test_to_dict_exposes_the_settings_a_reader_wants(self):

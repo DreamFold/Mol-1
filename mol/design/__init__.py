@@ -43,6 +43,8 @@ def check_config(configs: Any) -> dict[str, bool]:
     mask_channel = bool(_get(configs, "design_mask_channel", "enable", default=False))
     epitope = bool(_get(configs, "design_epitope_channel", "enable", default=False))
     lora = bool(_get(configs, "lora", "enable", default=False))
+    atom_inputs = bool(_get(configs, "lora", "train_atom_inputs",
+                            default=False))
     alpha = float(_get(configs, "loss", "weight", "design_sequence", default=0.0))
     strict = bool(_get(configs, "load_strict", default=True))
     ema_decay = float(_get(configs, "ema_decay", default=-1.0))
@@ -299,7 +301,14 @@ def check_config(configs: Any) -> dict[str, bool]:
         missing = [name for name, on in (("lora_", lora),
                                          ("design_sequence_head", head),
                                          ("design_mask_channel", mask_channel),
-                                         ("design_epitope_channel", epitope))
+                                         ("design_epitope_channel", epitope),
+                                         # Not zero-init and not new: this
+                                         # one is PRETRAINED, so a frozen EMA
+                                         # copy is a plausible projection
+                                         # rather than an obvious no-op --
+                                         # harder to spot, not easier.
+                                         ("linear_no_bias_f",
+                                          lora and atom_inputs))
                    if on and not any(kw in name or name in kw
                                      for kw in keywords)]
         if missing:

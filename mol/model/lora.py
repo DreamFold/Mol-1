@@ -89,6 +89,7 @@ __all__ = [
     "ATTENTION_TARGETS",
     "TRANSITION_TARGETS",
     "UNSAFE_TARGETS",
+    "ATOM_INPUT_TRAINABLE",
     "TARGET_SETS",
     "resolve_targets",
     "inject",
@@ -400,6 +401,41 @@ DEFAULT_ALSO_TRAINABLE: tuple[str, ...] = (
     # no-op for ever and the run looks identical to one without it.
     "design_mask_channel",
     "design_epitope_channel",
+)
+
+#: OPT-IN, for the geometric codebook only. ``AtomAttentionEncoder`` turns a
+#: designed slot's reference card into its input vector, and under the
+#: codebook every one of those cards is blank by construction: masking
+#: leaves ``ref_pos`` at the origin, ``element`` at carbon, ``ref_mask`` at
+#: 1 and ``ref_charge`` at 0, identical for all fourteen slots. The ONLY
+#: thing that separates slot 0 from slot 13 is ``ref_atom_name_chars``, the
+#: 4x64 character encoding of the names ``DS00``..``DS13``.
+#:
+#: That encoding is consumed by ``linear_no_bias_f``
+#: (``modules/transformer.py:846``, 385 -> c_atom), which is pretrained on
+#: real PDB atom names and has never seen the string ``DS00``. It matches no
+#: glob in :data:`ATTENTION_TARGETS`, so under ``lora.targets=attention`` it
+#: is FROZEN: the fourteen slot identities are fourteen arbitrary fixed
+#: directions, and attention adapters can reweight them but cannot re-embed
+#: them.
+#:
+#: Full training rather than an adapter, for two reasons. The projection is
+#: ~49k parameters and a rank-16 LoRA on it would be ~8k -- so the adapter
+#: is not the cheaper option, it is merely the more constrained one. And
+#: what is wanted is a NEW input map for fourteen unseen tokens, which is
+#: not a low-rank nudge to an existing one.
+#:
+#: Matches both instances by substring: the encoder inside
+#: ``DiffusionModule`` (``modules/diffusion.py:341``), which is the one that
+#: places atoms, and the encoder inside ``InputFeatureEmbedder``
+#: (``modules/embedders.py:55``), which shapes the token representation.
+#: Together ~98k parameters against the adapter's 5.06M.
+#:
+#: NOT in the default set. In sequence mode a designed residue keeps real
+#: atom names, so there is no unseen vocabulary and unfreezing this would
+#: change what every SFT run trains for no stated reason.
+ATOM_INPUT_TRAINABLE: tuple[str, ...] = (
+    "linear_no_bias_f",
 )
 
 

@@ -265,8 +265,13 @@ def _unk_reference() -> dict:
     atoms and renaming to UNK hides the identity from the atom COUNT and
     the residue NAME while leaving it legible in the reference geometry.
 
-    `ref_element`, `ref_charge` and `ref_mask` carry no such signal --
+    `ref_element`, `ref_charge` and `ref_mask` carry no such signal HERE --
     measured identical across all 19 types -- so only `ref_pos` is replaced.
+    "Here" is load-bearing: this is the SEQUENCE path, which trims to
+    `N CA C O CB`, and those five atoms are neutral in every residue type.
+    The codebook path keeps the whole side chain, where LYS/ARG/HIS carry a
+    formal +1, so it has to mask `ref_charge` as well -- see
+    `codebook.mask_reference`.
     """
     global _UNK_REFERENCE
     if _UNK_REFERENCE is None:
