@@ -442,3 +442,118 @@ class TestTrainingDtypes:
         with torch.amp.autocast("cpu", dtype=torch.bfloat16):
             out = _call(true.clone(), true, a2t, dm, cm, rep)
         assert out[f"{RECOVERY_PREFIX}rmsd_designed"] < 1e-2
+
+
+class TestTheFitIsScopedToTheDesignedChains:
+    """The xid 415 symptom, reproduced and fixed.
+
+    A single rigid superposition across every non-designed atom makes the
+    number dominated by inter-chain docking error. On xid 415 `rmsd_context`
+    swung 3.5 -> 17.1 -> 5.4 A between adjacent steps while the structure
+    barely moved -- the antigen's pose relative to the Fv was what changed.
+    Scoping the fit to the chains that carry designed residues removes it.
+    """
+
+    @staticmethod
+    def _two_chains():
+        """Tokens 0-5 are the designed chain, 6-11 an 'antigen'."""
+        true, a2t, dm, cm, rep = _fixture()
+        asym = torch.zeros(N_TOKEN, dtype=torch.long)
+        asym[6:] = 1
+        assert bool(dm[:6].any()) and not bool(dm[6:].any())
+        return true, a2t, dm, cm, rep, asym
+
+    def _call(self, pred, true, a2t, dm, cm, rep, asym):
+        return design_rmsd(
+            pred_coords=pred, true_coords=true, coordinate_mask=cm,
+            atom_to_token_idx=a2t, design_mask=dm, rep_atom_mask=rep,
+            asym_id=asym,
+        )
+
+    def test_a_docking_error_no_longer_contaminates_the_number(self):
+        true, a2t, dm, cm, rep, asym = self._two_chains()
+        pred = true.clone()
+        # Move the antigen 25 A away and spin it: a pure docking error,
+        # every chain's internal geometry untouched.
+        other = (asym[a2t] == 1)
+        pred[other] = pred[other] @ _rotation(1.1).T + torch.tensor([25., 0., 0.])
+
+        scoped = self._call(pred, true, a2t, dm, cm, rep, asym)
+        assert scoped[f"{RECOVERY_PREFIX}rmsd_context"] < 1e-2
+        assert scoped[f"{RECOVERY_PREFIX}rmsd_designed"] < 1e-2
+
+    def test_the_scoping_is_what_does_it(self):
+        # Mutation control: same inputs, asym_id withheld.
+        true, a2t, dm, cm, rep, asym = self._two_chains()
+        pred = true.clone()
+        other = (asym[a2t] == 1)
+        pred[other] = pred[other] @ _rotation(1.1).T + torch.tensor([25., 0., 0.])
+        unscoped = self._call(pred, true, a2t, dm, cm, rep, asym=None)
+        assert unscoped[f"{RECOVERY_PREFIX}rmsd_context"] > 5.0
+
+    def test_a_real_loop_error_still_registers(self):
+        # The fix must not make everything zero.
+        true, a2t, dm, cm, rep, asym = self._two_chains()
+        pred = true.clone()
+        pred[dm[a2t]] += torch.tensor([3.0, 0.0, 0.0])
+        out = self._call(pred, true, a2t, dm, cm, rep, asym)
+        assert abs(float(out[f"{RECOVERY_PREFIX}rmsd_designed"]) - 3.0) < 1e-2
+        assert out[f"{RECOVERY_PREFIX}rmsd_context"] < 1e-2
+
+    def test_atoms_outside_the_designed_chains_are_dropped_entirely(self):
+        # Not merely excluded from the fit -- excluded from the scored set
+        # too, since a chain cannot be scored in a frame never fitted to it.
+        true, a2t, dm, cm, rep, asym = self._two_chains()
+        pred = true.clone()
+        pred[asym[a2t] == 1] += 100.0
+        out = self._call(pred, true, a2t, dm, cm, rep, asym)
+        assert out[f"{RECOVERY_PREFIX}rmsd_context"] < 1e-2
+
+    def test_it_reports_how_many_chains_it_fitted(self):
+        true, a2t, dm, cm, rep, asym = self._two_chains()
+        one = self._call(true.clone(), true, a2t, dm, cm, rep, asym)
+        assert int(one[f"{RECOVERY_PREFIX}n_context_chains"]) == 1
+        # Designed residues in BOTH chains -- heavy and light, the usual Fv.
+        dm2 = dm.clone(); dm2[8] = True
+        both = design_rmsd(
+            pred_coords=true.clone(), true_coords=true, coordinate_mask=cm,
+            atom_to_token_idx=a2t, design_mask=dm2, rep_atom_mask=rep,
+            asym_id=asym)
+        assert int(both[f"{RECOVERY_PREFIX}n_context_chains"]) == 2
+
+    def test_the_fallback_is_visible_not_silent(self):
+        # Without asym_id the old all-chain behaviour is used. That changes
+        # what every other number means, so it must be readable off the
+        # metrics rather than inferred from the config.
+        true, a2t, dm, cm, rep, _ = self._two_chains()
+        out = design_rmsd(
+            pred_coords=true.clone(), true_coords=true, coordinate_mask=cm,
+            atom_to_token_idx=a2t, design_mask=dm, rep_atom_mask=rep,
+            asym_id=None)
+        assert int(out[f"{RECOVERY_PREFIX}n_context_chains"]) == 0
+
+    def test_a_single_chain_system_is_unchanged_by_scoping(self):
+        true, a2t, dm, cm, rep = _fixture()
+        asym = torch.zeros(N_TOKEN, dtype=torch.long)
+        pred = true + torch.randn(N_ATOM, 3) * 0.5
+        a = design_rmsd(pred_coords=pred, true_coords=true, coordinate_mask=cm,
+                        atom_to_token_idx=a2t, design_mask=dm,
+                        rep_atom_mask=rep, asym_id=asym)
+        b = design_rmsd(pred_coords=pred, true_coords=true, coordinate_mask=cm,
+                        atom_to_token_idx=a2t, design_mask=dm,
+                        rep_atom_mask=rep, asym_id=None)
+        for key in ("rmsd_designed", "rmsd_context", "rmsd_designed_ca"):
+            assert torch.allclose(a[f"{RECOVERY_PREFIX}{key}"],
+                                  b[f"{RECOVERY_PREFIX}{key}"]), key
+
+    def test_the_adapter_passes_asym_id_through(self):
+        true, a2t, dm, cm, rep, asym = self._two_chains()
+        pred_d = {"coordinate_mini": torch.stack([true.clone(), true.clone()])}
+        feat = {"atom_to_token_idx": a2t, "design_mask": dm,
+                "distogram_rep_atom_mask": rep, "asym_id": asym}
+        label = {"coordinate": true, "coordinate_mask": cm}
+        out = maybe_design_rmsd(pred_d, feat, label)
+        assert int(out[f"{RECOVERY_PREFIX}n_context_chains"]) == 1
+        feat.pop("asym_id")
+        assert int(maybe_design_rmsd(pred_d, feat, label)[
+            f"{RECOVERY_PREFIX}n_context_chains"]) == 0

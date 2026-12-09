@@ -307,6 +307,7 @@ def design_rmsd(
     design_mask: torch.Tensor,
     rep_atom_mask: Optional[torch.Tensor] = None,
     fake_atom_mask: Optional[torch.Tensor] = None,
+    asym_id: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     """Designed-region RMSD over REAL atoms, measured in the framework's frame.
 
@@ -339,14 +340,42 @@ def design_rmsd(
         so the fake-atom exclusion is a no-op here and this number was
         never at risk.
     ``rmsd_context``
-        RMSD of the atoms the fit was made on. A sanity rail, not a
-        result: if this is large the superposition failed and the two
-        numbers above describe nothing.
+        RMSD of the atoms the fit was made on -- the designed chains'
+        framework. A sanity rail, not a result: if this is large the
+        superposition failed and the two numbers above describe nothing.
+    ``n_context_chains``
+        How many chains the fit spanned. Exists so the fallback below is
+        visible: a silent switch between a one-chain and an all-chain fit
+        would change what every other number means with nothing to say so.
     ``n_designed_atoms``
         How many REAL atoms the designed numbers were averaged over.
         Without it an RMSD computed over three atoms is indistinguishable
         from one computed over three hundred -- and under the codebook it
         also says how much of the 14-slot layout was genuine.
+
+    WHY THE FIT IS SCOPED TO THE DESIGNED CHAINS
+    --------------------------------------------
+    Fitting one rigid superposition across every non-designed atom in a
+    complex makes the number dominated by INTER-chain docking error, not
+    by the local geometry it is supposed to describe. Measured on xid 415,
+    the all-chain fit swung 3.5 -> 17.1 -> 5.4 A between adjacent steps
+    while the underlying structure changed hardly at all: the antigen's
+    pose relative to the Fv was moving, and it swamped everything.
+
+    So the fit uses only the chains that actually carry designed residues
+    -- the Fv, normally heavy and light together, which is one rigid body
+    and the frame the loops are built in. Antigen and context chains are
+    dropped from the superposition AND from the scored set, because a
+    chain cannot be scored in a frame that was not fitted to it.
+
+    What this gives up, stated plainly: nothing here measures whether the
+    antibody docks onto the antigen correctly. That is a real question and
+    it needs its own metric; this one answers "given the scaffold, are the
+    loops right", which is the Stage 1a criterion.
+
+    Without `asym_id` the fit falls back to all non-designed atoms, the
+    behaviour before this existed. ``n_context_chains`` reports which
+    happened.
 
     WHY PARKED SLOTS ARE EXCLUDED
     -----------------------------
@@ -385,6 +414,9 @@ def design_rmsd(
         fake_atom_mask: ``[N_atom]``, true on the codebook's parked slots.
             Absent on a sequence-head run, where every atom is real and
             this is correctly a no-op.
+        asym_id: ``[N_token]`` chain index per token. Scopes the fit to the
+            designed chains; see above. Optional, and its absence is
+            reported rather than hidden.
 
     Returns an empty dict when nothing was designed, when nothing survives
     the resolved mask, or when fewer than three atoms are left to fit on --
@@ -433,6 +465,21 @@ def design_rmsd(
         resolved = resolved & ~fake_atom_mask.reshape(-1).to(torch.bool)
 
     atom_is_design = design_mask[atom_to_token_idx]            # [N_atom]
+
+    # Scope to the chains that carry designed residues. Folded into
+    # `resolved` for the same reason the fake-atom mask is: it then governs
+    # the fit, the scored set and the atom count together, with no way for
+    # the three to disagree about which atoms they used.
+    if asym_id is not None:
+        aid = asym_id.reshape(-1).long()                      # [N_token]
+        designed_chains = torch.unique(aid[design_mask])
+        n_chains = int(designed_chains.numel())
+        resolved = resolved & torch.isin(aid, designed_chains)[atom_to_token_idx]
+    else:
+        # The pre-scoping behaviour. Reported, not hidden -- see the
+        # `n_context_chains` note in the docstring.
+        n_chains = 0
+
     designed = resolved & atom_is_design
     context = resolved & ~atom_is_design
 
@@ -470,6 +517,8 @@ def design_rmsd(
             float(int(designed.sum(-1).to(torch.float).mean())),
             device=pred.device,
         ),
+        f"{RECOVERY_PREFIX}n_context_chains": torch.as_tensor(
+            float(n_chains), device=pred.device),
     }
 
     if rep_atom_mask is not None:
@@ -539,4 +588,8 @@ def maybe_design_rmsd(
             # `.get`, not `[...]`: present on codebook runs only. A
             # sequence-head run has no parked slots and passes None.
             fake_atom_mask=input_feature_dict.get("fake_atom_mask"),
+            # Scopes the superposition to the designed chains. `.get`, so a
+            # feature dict without it falls back rather than raising -- the
+            # fallback is reported as `n_context_chains == 0`.
+            asym_id=input_feature_dict.get("asym_id"),
         )
