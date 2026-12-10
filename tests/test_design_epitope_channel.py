@@ -471,7 +471,11 @@ class TestSubmitTime(unittest.TestCase):
             fn(flags)
 
     def test_all_four_summing_to_one_passes(self):
+        # `load_strict` is spelled out because `design_mask_channel` is on by
+        # default, so this is a design run and the preflight would otherwise
+        # refuse it for that unrelated reason before reaching the shares.
         fn, _, flags = self._check({
+            "load_strict": False,
             "data.design.specify_binding": 0.3,
             "data.design.specify_not_binding": 0.1,
             "data.design.specify_binding_not_binding": 0.1,

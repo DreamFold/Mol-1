@@ -220,9 +220,14 @@ class Mol(nn.Module):
         # tested separately at each is how three agree and the fourth does
         # not.
         # `sequence` is the default and builds exactly what this did before.
-        self.design_mechanism = design_identity.get(
-            configs.get("data", {}).get("design", None)
-            if hasattr(configs.get("data", {}), "get") else None)
+        _design_configs = (configs.get("data", {}).get("design", None)
+                           if hasattr(configs.get("data", {}), "get") else None)
+        self.design_mechanism = design_identity.get(_design_configs)
+        # Resolved ONCE here rather than at each readout call: the two call
+        # sites are in the training and eval loops, and re-reading a config
+        # per step is how the two quietly end up disagreeing.
+        self.design_per_class_metrics = design_readout.per_class_enabled(
+            _design_configs)
         # Attached INTO the diffusion decoder, not held here. The head reads
         # the denoiser's atom activations, so its cross-entropy backprops
         # into the diffusion module -- BoltzGen's `predict_res_type`. Kept
@@ -815,7 +820,8 @@ class Mol(nn.Module):
         # at all. HERE and not beside the head, because it reads
         # `pred_dict["coordinate"]`, which only exists once sampling has run.
         log_dict.update(design_readout.maybe_codebook_recovery(
-            self.design_mechanism, pred_dict, input_feature_dict))
+            self.design_mechanism, pred_dict, input_feature_dict,
+            per_class=self.design_per_class_metrics))
 
         pred_dict["contact_probs"] = autocasting_disable_decorator(True)(
             sample_confidence.compute_contact_prob
@@ -1032,7 +1038,8 @@ class Mol(nn.Module):
             # whole mechanism rides the diffusion objective. A sequence-head
             # run returns {} and is untouched.
             log_dict.update(design_readout.maybe_codebook_recovery(
-                self.design_mechanism, pred_dict, input_feature_dict))
+                self.design_mechanism, pred_dict, input_feature_dict,
+                per_class=self.design_per_class_metrics))
 
             # Permute ground truth to match mini-rollout prediction
             (

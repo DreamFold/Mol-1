@@ -203,10 +203,6 @@ class TestSlotNames(unittest.TestCase):
             self.assertLessEqual(len(n), 4, n)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestNativeNameIsRequired(unittest.TestCase):
     """The blanker renames a designed residue to UNK BEFORE the gather.
 
@@ -683,3 +679,7 @@ class TestNothingReachesTheModelThatNamesTheResidue(unittest.TestCase):
         cb.mask_reference(arr, np.ones(1, dtype=bool), np.zeros(1, dtype=int),
                           None)
         self.assertEqual(str(np.asarray(arr.element)[0]), "C")
+
+
+if __name__ == "__main__":
+    unittest.main()

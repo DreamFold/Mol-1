@@ -89,31 +89,56 @@ def eval_namespace(test_name: str, n_test_sets: int) -> str:
 
 DESIGN_METRIC_NAMESPACE = "design"
 
-#: Keys the model's forward emits for the codebook readout.
+#: The codebook decode metrics get a W&B section of their own. They are
+#: ~76 keys that only exist for a mechanism which hides identity in atom
+#: placement, and they were drowning the handful that describe any design
+#: run at all. See `mol.design.readout.CODEBOOK_PREFIX`.
+CODEBOOK_METRIC_NAMESPACE = "codebook"
+
+#: Keys the model's forward emits for the mechanism-agnostic readout
+#: (the RMSDs and their counts).
 READOUT_PREFIX = "design_readout/"
 
+#: Keys the model's forward emits for the codebook decode.
+CODEBOOK_READOUT_PREFIX = "codebook_readout/"
 
-def design_metric_name(key: str) -> Optional[str]:
-    """The shortened key for a design metric, or None if `key` is not one.
+
+def is_readout_key(key: str) -> bool:
+    """True for a key the model's forward emits as a design readout.
+
+    The forward's `log_dict` is filtered on this rather than on "loss",
+    because a codebook run adds no loss term and its readout would
+    otherwise be computed and silently dropped.
+    """
+    return key.startswith((READOUT_PREFIX, CODEBOOK_READOUT_PREFIX))
+
+
+def design_metric_name(key: str) -> Optional[tuple[str, str]]:
+    """`(namespace, short key)` for a design metric, or None if not one.
 
     `aggregate_losses` names sub-metrics `f"{loss_name}/{key}"`, so the
     prefix is redundant once the namespace carries it: `design/recovery`
     rather than `design/design_sequence_loss/recovery`.
+
+    Returns the namespace too, because the two readouts do not share one.
+    The codebook's decode metrics go to `codebook/`; everything else --
+    the sequence head's loss and recovery, and the RMSDs, which are
+    computed whatever the mechanism -- goes to `design/`, so those stay
+    comparable across mechanisms on one chart.
     """
-    # The codebook's readout. Its metrics come from the forward's log_dict
-    # rather than from a loss, because a codebook run HAS no sequence loss
-    # -- but they are the same quantities under the same names, so they must
-    # land in the same section or the two mechanisms cannot be compared on
-    # one chart.
+    # Both readouts come from the forward's log_dict rather than from a
+    # loss, because a codebook run HAS no sequence loss.
+    if key.startswith(CODEBOOK_READOUT_PREFIX):
+        return (CODEBOOK_METRIC_NAMESPACE, key[len(CODEBOOK_READOUT_PREFIX):])
     if key.startswith(READOUT_PREFIX):
-        return key[len(READOUT_PREFIX):]
+        return (DESIGN_METRIC_NAMESPACE, key[len(READOUT_PREFIX):])
     if key == "design_sequence_loss":
-        return "sequence_loss"
+        return (DESIGN_METRIC_NAMESPACE, "sequence_loss")
     if key == "weighted_design_sequence_loss":
-        return "weighted_sequence_loss"
+        return (DESIGN_METRIC_NAMESPACE, "weighted_sequence_loss")
     prefix = "design_sequence_loss/"
     if key.startswith(prefix):
-        return key[len(prefix):]
+        return (DESIGN_METRIC_NAMESPACE, key[len(prefix):])
     return None
 
 
@@ -722,7 +747,7 @@ class MolTrainer(object):
                         ]
                     simple_metrics.update(
                         {k: v for k, v in forward_log.items()
-                         if k.startswith(READOUT_PREFIX)})
+                         if is_readout_key(k)})
                     # Loss forward
                     _, loss_dict, batch = self.get_loss(batch, mode="eval")
                     # lDDT metrics
@@ -736,11 +761,16 @@ class MolTrainer(object):
                 # Update metric aggregator
                 for key, value in simple_metrics.items():
                     # Same shortening on the eval side, so a reader can put
-                    # `design/recovery` next to `design_eval/recovery` and
-                    # see one quantity rather than two spellings of it.
-                    short = design_metric_name(key)
+                    # `design/recovery` next to `eval/recovery` and see one
+                    # quantity rather than two spellings of it.
+                    #
+                    # The NAMESPACE is discarded here on purpose: everything
+                    # evaluated belongs under `eval/` whichever section its
+                    # training twin lives in, so the codebook's keys become
+                    # `eval/count_exact`, not `eval/codebook/count_exact`.
+                    renamed = design_metric_name(key)
                     simple_metric_wrapper.add(
-                        f"{ema_suffix}{short if short is not None else key}",
+                        f"{ema_suffix}{renamed[1] if renamed is not None else key}",
                         value,
                         namespace=eval_namespace(test_name, len(self.test_dls)),
                     )
@@ -798,7 +828,7 @@ class MolTrainer(object):
             batch, forward_log = self.model_forward(batch, mode="train")
             loss, loss_dict, _ = self.get_loss(batch, mode="train")
         loss_dict.update({k: v for k, v in forward_log.items()
-                          if k.startswith(READOUT_PREFIX)})
+                          if is_readout_key(k)})
 
         if self.configs.dtype in ["bf16", "fp32"]:
             if is_loss_nan_check(loss):
@@ -822,14 +852,17 @@ class MolTrainer(object):
             # The filter runs on the ORIGINAL key: every design sub-metric
             # happens to contain "loss" via its prefix, and renaming first
             # would drop `recovery` and `n_residues` entirely.
-            if "loss" not in key and not key.startswith(READOUT_PREFIX):
+            if "loss" not in key and not is_readout_key(key):
                 continue
-            short = design_metric_name(key)
-            if short is None:
+            renamed = design_metric_name(key)
+            if renamed is None:
                 self.train_metric_wrapper.add(key, value, namespace="train")
             else:
-                self.train_metric_wrapper.add(
-                    short, value, namespace=DESIGN_METRIC_NAMESPACE)
+                # The namespace comes from the key, not from a constant:
+                # the codebook decode goes to `codebook/`, the sequence
+                # head and the RMSDs to `design/`.
+                namespace, short = renamed
+                self.train_metric_wrapper.add(short, value, namespace=namespace)
         torch.cuda.empty_cache()
 
     def run(self) -> None:

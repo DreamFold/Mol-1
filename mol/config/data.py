@@ -97,15 +97,22 @@ data_configs = {
         "crop_to_fv": False,
         "context_cutoff": 8.0,
         "fv_spans_path": "",
-        "crop_mode": "paratope",
+        "crop_mode": "paratope+epitope",
         "crop_spatial_only": True,
-        # Which mechanism carries residue identity: "sequence" (a head on the
-        # trunk) or "codebook" (14 slots, identity in atom placement).
-        "identity": "sequence",
-        # Codebook only. "zero" puts every designed slot's ref_pos at the
-        # origin, as boltzgen does; "unk" keeps UNK's N/CA/C/O on slots 0-3.
+        # What a design sample is: "abselector" (CDRs only) : "generate"
+        # (also designs a random span on a full_fold sample).
+        "task_mode": "abselector",
+        # generate only. Chance a full_fold sample designs, and the span
+        # length in residues. Rate is not 1.0 -- see blank.py.
+        "full_fold_design_rate": 0.3,
+        "full_fold_span_min": 5,
+        "full_fold_span_max": 30,
+        # Residue identity mechanism: "sequence" : "codebook"
+        "identity": "codebook",
         "codebook_reference": "zero",
-        # Epitope marks (Task 8). The four shares are boltzgen's shipped
+        # Flag to log codebook recall and precision metrics to w&b.
+        "per_class_metrics": True,
+        # Epitope marks. The four shares are boltzgen's shipped
         # defaults and must sum to 1; specify_none=1.0 switches the marks
         # off while leaving the draw order intact.
         "specify_binding_sites": True,

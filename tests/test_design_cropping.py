@@ -418,6 +418,92 @@ class TestEndToEnd(unittest.TestCase):
         self.assertGreater(len(dataset.indices_list), 0)
 
 
+@unittest.skipUnless(can_read_prepared_data(), "prepared data not readable here")
+class TestTheRowFilterIsAntibodyOnly(unittest.TestCase):
+    """`design_role` is a CDR-derived column, so requiring it is a CDR-only
+    requirement -- and `generate` exists precisely to design structures that
+    have no CDR table.
+
+    Under `abselector` the loud raise stays: there, a missing column really
+    does mean "most rows will centre the crop away from the CDRs", which is
+    the silent failure the guard was written for. Under `generate` there are
+    no CDRs to miss, so every row is an equally good candidate -- the same
+    assumption plain pretraining already makes.
+    """
+
+    def _dataset(self, indices_fpath, task_mode, enable=True):
+        import copy as _copy
+        import logging
+
+        from mol.config import configs as base_configs, parse_configs
+        from mol.config.data import data_configs
+        from mol.data.pipeline.dataset import BaseSingleDataset
+
+        logging.disable(logging.INFO)
+        cfg = parse_configs({**_copy.deepcopy(base_configs),
+                             **{"data": _copy.deepcopy(data_configs)}},
+                            arg_str="", fill_required_with_null=True)
+        design = dict(cfg.data.design.to_dict())
+        design["enable"] = enable
+        design["task_mode"] = task_mode
+        return BaseSingleDataset(
+            mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
+            indices_fpath=str(indices_fpath),
+            cropping_configs=cfg.data.weightedPDB_before210930_v20260101
+                                .cropping_configs.to_dict(),
+            name="design_demo", design=design, seed=42, pdb_list=[],
+            random_sample_if_failed=False)
+
+    def _without_the_column(self):
+        """The demo index with `design_role` dropped -- a stand-in for any
+        corpus not prepared with `--cdr_annotations`, e.g. protenix."""
+        import tempfile
+
+        import pandas as pd
+
+        from mol.design.cdr import DESIGN_ROLE_COLUMN
+
+        frame = pd.read_csv(DEMO / "indices.csv")
+        self.assertIn(DESIGN_ROLE_COLUMN, frame.columns)
+        stripped = frame.drop(columns=[DESIGN_ROLE_COLUMN])
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8")
+        stripped.to_csv(handle.name, index=False)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name, len(frame)
+
+    def test_generate_keeps_every_row_when_the_column_is_absent(self):
+        path, total = self._without_the_column()
+        dataset = self._dataset(path, "generate")
+        self.assertEqual(len(dataset.indices_list), total)
+
+    def test_generate_matches_a_plain_folding_run_row_for_row(self):
+        """The point of the gate: switching design ON must not silently
+        change which rows a non-antibody corpus trains on."""
+        path, _ = self._without_the_column()
+        designing = self._dataset(path, "generate")
+        folding = self._dataset(path, "abselector", enable=False)
+        self.assertEqual(len(designing.indices_list), len(folding.indices_list))
+
+    def test_abselector_still_raises_when_the_column_is_absent(self):
+        path, _ = self._without_the_column()
+        with self.assertRaises(ValueError) as caught:
+            self._dataset(path, "abselector")
+        self.assertIn("design_role", str(caught.exception))
+
+    def test_generate_still_filters_when_the_column_is_present(self):
+        """A mixed design_train + protenix run keeps the antibody behaviour
+        on the antibody half -- the gate is on the COLUMN, not on the mode
+        alone."""
+        from mol.design.cdr import DESIGN_ROLE_COLUMN
+
+        dataset = self._dataset(DEMO / "indices.csv", "generate")
+        self.assertEqual(
+            set(dataset.indices_list[DESIGN_ROLE_COLUMN].unique()), {"antibody"})
+        self.assertGreater(len(dataset.indices_list), 0)
+
+
 class TestCentroidPicker(unittest.TestCase):
     """Where the crop CENTRES, which is not where it KEEPS.
 

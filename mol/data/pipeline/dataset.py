@@ -207,20 +207,43 @@ class BaseSingleDataset(Dataset):
         # antibody nor its antigen. Note the sampling weight is per row, so
         # leaving the others in also spends most draws on structures' glycans
         # rather than on their design tasks.
+        #
+        # All of that reasoning is ANTIBODY reasoning, which is why the filter
+        # is gated on the task mode. Under `generate` a corpus with no CDR
+        # table is a legitimate design set -- that is the whole point of the
+        # mode -- and there are no CDRs for the crop to miss, so every row is
+        # an equally good candidate. Requiring a CDR-derived column there
+        # would make `generate` unusable on exactly the data it exists for.
+        # A set that DOES carry the column is still filtered, so a mixed
+        # design_train + protenix run keeps the antibody behaviour on the
+        # antibody half.
         if self.design_schedule is not None:
             from mol.design.cdr import DESIGN_ROLE_COLUMN
 
+            task_mode = str((self.design_configs or {}).get(
+                "task_mode", "abselector") or "abselector")
             if DESIGN_ROLE_COLUMN not in indices_list.columns:
-                raise ValueError(
-                    f"design is enabled but {self.indices_fpath} has no "
-                    f"{DESIGN_ROLE_COLUMN!r} column. Re-run "
-                    "scripts/prepare_training_data.py with --cdr_annotations; "
-                    "without it every row is kept and most of them centre the "
-                    "crop away from the CDRs.")
-            valid_mask = indices_list[DESIGN_ROLE_COLUMN] == "antibody"
-            indices_list = indices_list[valid_mask]
-            logger.info(f"[filtered by {DESIGN_ROLE_COLUMN}] #Rows: {len(indices_list)}")
-            self.check_indices_list(indices_list, f"{DESIGN_ROLE_COLUMN} filtering")
+                if task_mode != "generate":
+                    raise ValueError(
+                        f"design is enabled but {self.indices_fpath} has no "
+                        f"{DESIGN_ROLE_COLUMN!r} column. Re-run "
+                        "scripts/prepare_training_data.py with "
+                        "--cdr_annotations; without it every row is kept and "
+                        "most of them centre the crop away from the CDRs. "
+                        "(data.design.task_mode='generate' does not need the "
+                        "column -- it designs a random span instead.)")
+                logger.info(
+                    "[%s] no %r column and task_mode='generate': keeping all "
+                    "%d rows. Every row is a design candidate because there "
+                    "are no CDRs to centre the crop on.",
+                    self.name, DESIGN_ROLE_COLUMN, len(indices_list))
+            else:
+                valid_mask = indices_list[DESIGN_ROLE_COLUMN] == "antibody"
+                indices_list = indices_list[valid_mask]
+                logger.info(
+                    f"[filtered by {DESIGN_ROLE_COLUMN}] #Rows: {len(indices_list)}")
+                self.check_indices_list(
+                    indices_list, f"{DESIGN_ROLE_COLUMN} filtering")
 
         # Filter by exclusion_dict
         for col_name, exclusion_list in self.exclusion_dict.items():

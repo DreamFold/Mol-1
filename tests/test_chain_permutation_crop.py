@@ -120,10 +120,6 @@ class TestBijectionIsRefusedNotFaked(unittest.TestCase):
         self.assertIn("{missing} of", src)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestDuplicateMolAtomIndex(unittest.TestCase):
     """The geometric codebook makes `mol_atom_index` non-unique.
 
@@ -191,3 +187,7 @@ class TestDuplicateMolAtomIndex(unittest.TestCase):
         # that is what the non-bijection ValueError upstream reads.
         out = self._select([8, 8], [8, 8, 8])
         self.assertEqual(out["_found"].tolist(), [True, True, False])
+
+
+if __name__ == "__main__":
+    unittest.main()

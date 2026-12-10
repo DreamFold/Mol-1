@@ -23,6 +23,128 @@ so recovery is measured on the same prediction the rest of the model's
 diagnostics describe. `pred_dict["coordinate"]` is a single denoising step
 from a random noise level, which would make recovery a function of the
 noise draw rather than of the model.
+
+WHAT EVERY KEY IS, AND IN WHAT UNITS
+------------------------------------
+The units are MIXED and that is a reading trap, not a detail. `count_error`
+2.7 and `misparked` 0.002 sit side by side on the same W&B panel and are
+not comparable: the first is a number of slots out of 10, the second a
+share. Nothing in a chart says which is which, so it is written down here.
+
+TWO SECTIONS, AND WHICH KEY GOES WHERE
+--------------------------------------
+Keys are emitted under one of two prefixes and reach W&B as two sections:
+
+  `codebook_readout/` -> `codebook/`   the decode. Only meaningful for a
+                                       mechanism that hides identity in
+                                       atom placement.
+  `design_readout/`   -> `design/`     true of ANY design run whatever the
+                                       mechanism -- the RMSDs and their
+                                       counts -- so they sit beside the
+                                       sequence head's own loss and
+                                       recovery and stay comparable.
+
+The split exists because the codebook emits ~76 keys -- 19 of its own
+plus three per residue class -- and the sequence head emits none of them; sharing one section buried the handful a reader scans
+on every run among keys that are absent on half of them.
+
+"residue" means a designed residue; "slot" means one of the 10 surplus
+slots in the 14-slot layout.
+
+  key                  unit               range    meaning
+  -------------------- ------------------ -------- -----------------------
+  recovery             share of residues  0-1      decoded the right
+                                                   residue type
+  undecodable          share of residues  0-1      matched no codeword
+
+  count_error          SLOTS, mean |err|  0-10     error in the TOTAL
+                                                   parked count, which
+                                                   fixes how many real
+                                                   atoms the residue has,
+                                                   i.e. which GROUP it is
+  count_exact          share of residues  0-1      got that total exactly
+                                                   right. The CEILING on
+                                                   recovery
+
+  split_error          SLOTS, mean |err|  0-10     error in how many went
+                                                   to N rather than O --
+                                                   scored ONLY on residues
+                                                   whose total is right
+  split_exact          share of residues  0-1      got the split exactly
+                       CONDITIONAL                 right, same restriction
+  split_n              COUNT of residues  0-n_res  the denominator those
+                                                   two average over
+
+  clean_exact          share of residues  0-1      no slot on CA or C,
+                       CONDITIONAL                 among those whose total
+                                                   AND split are right
+
+  misparked            share of SLOTS     0-1      (on_CA + on_C) / 10
+  parked_frac          share of SLOTS     0-1      (all parked) / 10
+  parked_on_{n,ca,c,o} SLOTS              0-10     mean slots on each
+  target_on_{n,o}      SLOTS              0-10     what the codeword asked
+
+  decoded_trp          share of residues  0-1      decoded as TRP
+  target_trp           share of residues  0-1      actually TRP
+
+  n_residues           COUNT of residues
+
+PER-CLASS, ONE SET PER RESIDUE IN THE CODE (20 of each)
+Toggled by `data.design.per_class_metrics`, default ON. Off skips the
+computation, not just the emission, and leaves every key above
+bit-identical -- so the two settings stay comparable on the headline
+numbers.
+
+  recall/<res>         share of residues  0-1      of the real <res>, how
+                       CONDITIONAL                 many were found
+  precision/<res>      share of residues  0-1      of those called <res>,
+                       CONDITIONAL                 how many were right
+  n/<res>              COUNT of residues           real <res> per sample
+
+  <res> is the lowercase three-letter name: `recall/trp`, `n/gly`. A class
+  absent from the batch omits its recall; a class never predicted omits
+  its precision -- omitted, not zero, because "never guessed TRP" is not
+  "always guessed TRP wrongly". With 20 classes and ~50 designed residues
+  that omission is the common case, so these keys appear and disappear
+  from step to step by design.
+
+  READ PRECISION FIRST. A degeneracy inflates a predicted class without
+  finding any more of them, so precision falls while recall can RISE --
+  TRP's precision is the gauge for the (0,0) "park nothing" trap and
+  GLY's for the opposite "park everything" collapse. Comparing the
+  marginal counts instead would miss both: the two marginals can match
+  exactly while every individual call is wrong.
+
+THE `design/` SECTION
+
+  rmsd_designed        ANGSTROM           >=0      designed real atoms
+  rmsd_designed_ca     ANGSTROM           >=0      designed CA only
+  rmsd_context         ANGSTROM           >=0      the atoms fitted on
+
+  n_designed_atoms     COUNT of atoms
+  n_context_chains     COUNT of chains             0 = scoping was off
+
+THE ONE IDENTITY WORTH REMEMBERING
+----------------------------------
+    recovery == count_exact * split_exact * clean_exact
+
+Each factor is conditional on the one before it, which is what makes the
+product telescope instead of triple-counting. It is the quickest check
+that a number is being read right: if the product does not match
+recovery, either a key came from the wrong step or something is broken.
+
+It also says WHERE the loss is. On xid 418 at step 470 the three read
+0.693 / 0.994 / ~1.0 -- the split and the convention are solved outright
+and every remaining point of recovery sits in `count_exact`.
+
+CONDITIONAL MEANS A MOVING DENOMINATOR
+--------------------------------------
+`split_exact` and `clean_exact` are shares of a SUBSET, and that subset
+can be tiny. `split_exact` 1.000 over 2 residues looks identical on a
+chart to 1.000 over 25 and means the opposite -- measured on xid 419,
+which hit 1.000 on five steps with 2 to 6 residues in the denominator.
+That is what `split_n` is for. `clean_exact`'s own denominator is
+`split_n * split_exact`.
 """
 
 from __future__ import annotations
@@ -31,20 +153,92 @@ from typing import Any, Mapping, Optional
 
 import torch
 
+from mol.data.constants import STD_RESIDUES
 from mol.design import codebook
 from mol.metrics.rmsd import partially_aligned_rmsd
 
 __all__ = [
-    "RECOVERY_PREFIX",
+    "CODEBOOK_PREFIX",
+    "DESIGN_PREFIX",
     "codebook_recovery",
     "design_rmsd",
     "maybe_design_rmsd",
 ]
 
-#: Namespace for every key this module emits. `mol.runner.train` maps it to
-#: the `design/` W&B section, the same one the sequence head's recovery
-#: lands in, so one chart answers the question for either mechanism.
-RECOVERY_PREFIX: str = "design_readout/"
+#: Namespace for the codebook decode metrics. `mol.runner.train` maps it to
+#: a W&B section of its own, `codebook/`.
+#:
+#: SEPARATE FROM `DESIGN_PREFIX` ON PURPOSE. Everything under this prefix
+#: only exists for a mechanism that hides identity in atom placement --
+#: `count_exact`, `split_exact`, `parked_on_*` and the per-class precision
+#: and recall are meaningless for the sequence head, which emits logits and
+#: parks nothing. Mixing the two put ~76 codebook-only keys in the same
+#: panel as the handful that describe ANY design run, so the keys a reader
+#: scans on every run were buried among keys that are absent on half of
+#: them.
+CODEBOOK_PREFIX: str = "codebook_readout/"
+
+#: Namespace for metrics that describe any design run whatever the
+#: mechanism -- today the RMSDs and their counts. Reaches W&B as `design/`,
+#: alongside the sequence head's own recovery and loss, so the two
+#: mechanisms stay comparable on one chart.
+DESIGN_PREFIX: str = "design_readout/"
+
+
+
+def _extreme_residues() -> tuple[str, str]:
+    """The two residues at the ends of the code: park nothing, park all.
+
+    DERIVED from `CODEWORD`, not hardcoded, for the same reason
+    `sequence_head.CLASSES` is derived from `STD_RESIDUES` -- a constant
+    copied by hand is a constant that drifts. Today this returns
+    ``("TRP", "GLY")``; if the codebook ever changed, the emitted key
+    names would change with it, which is visible rather than silent.
+
+    These two are not an arbitrary pick. They are the attractors of the
+    codebook's two known collapse modes, and each is the WHOLE of its
+    group -- no other residue shares their totals, so a miss here is
+    always a cross-group miss:
+
+      TRP  (0, 0)   "park nothing". A model that fails to park anything
+                    decodes as TRP, which is the (0,0) trap documented
+                    above. Its PRECISION is the gauge: low precision means
+                    the trap is firing.
+      GLY  (0, 10)  "park everything". The xid 409 collapse -- when
+                    `parked_frac` ran to 1.000 every residue read as GLY.
+                    Its precision catches the opposite degeneracy.
+
+    Every class now gets precision and recall, so these two are no longer
+    the only ones measured. They remain the two to READ FIRST, and the
+    first element is what `decoded_trp` / `target_trp` are named after.
+    """
+    totals = {r: n + o for r, (n, o) in codebook.CODEWORD.items()}
+    return min(totals, key=totals.get), max(totals, key=totals.get)
+
+
+#: Computed once; see :func:`_extreme_residues`.
+EXTREME_RESIDUES: tuple[str, str] = _extreme_residues()
+
+#: ``(lowercase name, STD_RESIDUES index)`` for every residue in the code,
+#: in index order. Built from `CODEWORD` rather than from `STD_RESIDUES` so
+#: that it covers exactly the classes the decoder can emit -- UNK (20) is a
+#: valid `STD_RESIDUES` entry and is not a codeword, and a per-class metric
+#: for a class no codeword can produce would read as a permanent zero.
+RESIDUE_CLASSES: tuple[tuple[str, int], ...] = tuple(
+    sorted(((name.lower(), int(STD_RESIDUES[name])) for name in codebook.CODEWORD),
+           key=lambda pair: pair[1]))
+
+
+#: Default for `codebook_recovery(per_class=...)`, and the default of the
+#: `data.design.per_class_metrics` config that feeds it.
+#:
+#: ON, because the per-class table is what attributes a count error to a
+#: residue -- the aggregate `count_exact` says how much is wrong and never
+#: which. Turn it off when the 60 extra keys are more noise than the
+#: attribution is worth, or to compare a run against one logged before the
+#: table existed. Nothing above the table changes either way, so `recovery`
+#: and the three factors stay comparable across the setting.
+PER_CLASS_DEFAULT: bool = True
 
 
 def codebook_recovery(
@@ -54,6 +248,7 @@ def codebook_recovery(
     restype_clone: torch.Tensor,
     threshold: float = codebook.DECODE_THRESHOLD,
     ignore_index: int = -100,
+    per_class: bool = PER_CLASS_DEFAULT,
 ) -> dict[str, torch.Tensor]:
     """Decode designed tokens from coordinates and score against the truth.
 
@@ -65,6 +260,10 @@ def codebook_recovery(
         design_mask: ``[N_token]``, true where the token was designed.
         restype_clone: ``[N_token]`` of ``STD_RESIDUES`` indices, with
             ``ignore_index`` where the token was not designed.
+        per_class: emit ``recall/<res>``, ``precision/<res>`` and
+            ``n/<res>`` for all 20 classes. False skips the computation
+            outright, not just the emission, and leaves every other key
+            bit-identical.
 
     Returns ``recovery``, ``n_residues`` and ``undecodable`` -- the last
     being the share of designed residues whose slot counts match no
@@ -156,7 +355,14 @@ def codebook_recovery(
     # `codebook.decode_residue`. So it is EXPOSED instead -- compare
     # `decoded_trp` against `target_trp` below, and read the pair rather
     # than `undecodable` alone.
+    # `table[0, 0]` IS `EXTREME_RESIDUES[0]` -- the residue whose codeword
+    # parks nothing. Asserted rather than assumed, because the two are
+    # derived by different routes (the decode table vs the codeword totals)
+    # and a codebook change that broke the correspondence would otherwise
+    # leave `decoded_trp` silently naming a different residue.
     trp_index = int(table[0, 0])
+    assert trp_index == int(STD_RESIDUES[EXTREME_RESIDUES[0]]), (
+        "the (0, 0) codeword is no longer the park-nothing extreme")
 
     target = restype_clone[design_mask]                     # [T]
     gradable = target != ignore_index
@@ -183,23 +389,23 @@ def codebook_recovery(
     # denoiser puts an atom it knows nothing about.
     counts_f = counts.float()[:, keep]                      # [S, T_graded, 4]
     stats = {
-        f"{RECOVERY_PREFIX}parked_on_{name}": counts_f[..., i].mean()
+        f"{CODEBOOK_PREFIX}parked_on_{name}": counts_f[..., i].mean()
         for i, name in enumerate(("n", "ca", "c", "o"))
     }
     # The single number that must reach zero: the convention parks on N and
     # O only, so ANY slot on CA or C makes the residue undecodable. It is
     # the leading indicator for `undecodable`, and unlike it, it is graded.
-    stats[f"{RECOVERY_PREFIX}misparked"] = (
+    stats[f"{CODEBOOK_PREFIX}misparked"] = (
         (counts_f[..., 1] + counts_f[..., 2]).mean() / n_surplus)
-    stats[f"{RECOVERY_PREFIX}parked_frac"] = counts_f.sum(-1).mean() / n_surplus
+    stats[f"{CODEBOOK_PREFIX}parked_frac"] = counts_f.sum(-1).mean() / n_surplus
 
     # The target counts come from `restype_clone` through the codeword, not
     # from the label coordinates -- so this works on the eval path too,
     # where no label is in scope.
     want = torch.as_tensor(codebook.codeword_counts_table(), device=slots.device)
     want = want[target[0][keep].clamp(min=0)]               # [T_graded, 2]
-    stats[f"{RECOVERY_PREFIX}target_on_n"] = want[:, 0].float().mean()
-    stats[f"{RECOVERY_PREFIX}target_on_o"] = want[:, 1].float().mean()
+    stats[f"{CODEBOOK_PREFIX}target_on_n"] = want[:, 0].float().mean()
+    stats[f"{CODEBOOK_PREFIX}target_on_o"] = want[:, 1].float().mean()
 
     # Decompose the miss. `misparked` only catches slots on CA or C, which
     # the code forbids outright; once the model learns that rule it goes to
@@ -227,11 +433,11 @@ def codebook_recovery(
 
     count_err = ((pred_n + pred_o) - (tgt_n + tgt_o)).abs()
     count_ok = count_err == 0
-    stats[f"{RECOVERY_PREFIX}count_error"] = count_err.mean()
+    stats[f"{CODEBOOK_PREFIX}count_error"] = count_err.mean()
     # The CEILING on recovery: a residue whose total is wrong cannot decode
     # correctly whatever its split does. Read recovery against this, not
     # against 1.0.
-    stats[f"{RECOVERY_PREFIX}count_exact"] = count_ok.to(pred_n.dtype).mean()
+    stats[f"{CODEBOOK_PREFIX}count_exact"] = count_ok.to(pred_n.dtype).mean()
 
     # Conditioned on the total being right, because that is what makes it a
     # decomposition rather than a second view of the same error -- and it
@@ -240,9 +446,34 @@ def codebook_recovery(
     split_err = (pred_n - tgt_n).abs()
     if bool(count_ok.any()):
         graded = split_err[count_ok]
-        stats[f"{RECOVERY_PREFIX}split_error"] = graded.mean()
-        stats[f"{RECOVERY_PREFIX}split_exact"] = (
+        stats[f"{CODEBOOK_PREFIX}split_error"] = graded.mean()
+        stats[f"{CODEBOOK_PREFIX}split_exact"] = (
             graded == 0).to(pred_n.dtype).mean()
+        # THE DENOMINATOR, and it is not optional. `split_exact` averages
+        # over the right-count residues only, so it reaches 1.000 just as
+        # readily over 2 residues as over 25 -- and on a chart those look
+        # identical while meaning opposite things. Measured on xid 419,
+        # `split_exact` hit exactly 1.000 on five steps with `count_exact`
+        # between 0.036 and 0.125, i.e. a denominator of 2 to 6 residues
+        # out of ~50. Read `split_exact` only beside this.
+        stats[f"{CODEBOOK_PREFIX}split_n"] = (
+            count_ok.to(pred_n.dtype).sum() / pred_n.shape[0])
+
+        # The third and last factor. A residue can have the right total AND
+        # the right split and still fail, because a stray slot on CA or C
+        # vetoes the decode outright -- and neither error above can see it,
+        # since both read only `on_N` and `on_O`. Without this the product
+        # `count_exact * split_exact` OVERSTATES recovery whenever
+        # `misparked` is non-zero: on xid 419 at `misparked` 0.70 the gap
+        # was 0.125, on xid 418 at `misparked` 0.002 it was ~0.
+        #
+        # With it the chain is complete and exact:
+        #     recovery == count_exact * split_exact * clean_exact
+        split_ok = count_ok & (split_err == 0)
+        if bool(split_ok.any()):
+            on_forbidden = counts_f[..., 1] + counts_f[..., 2]
+            stats[f"{CODEBOOK_PREFIX}clean_exact"] = (
+                on_forbidden[split_ok] == 0).to(pred_n.dtype).mean()
     # else: omitted rather than reported as 0 or nan. "No residue had the
     # right atom count" is not a split accuracy of zero, and a nan would
     # poison the running mean for the whole run.
@@ -250,30 +481,119 @@ def codebook_recovery(
     # The degeneracy gauge described at the `(0, 0)` comment above. When
     # `decoded_trp` runs far above `target_trp` the decode has collapsed and
     # every other number in this dict should be read with that in mind.
-    stats[f"{RECOVERY_PREFIX}decoded_trp"] = (
+    stats[f"{CODEBOOK_PREFIX}decoded_trp"] = (
         decoded == trp_index).float()[:, keep].mean()
-    stats[f"{RECOVERY_PREFIX}target_trp"] = (
+    stats[f"{CODEBOOK_PREFIX}target_trp"] = (
         target == trp_index).float()[:, keep].float().mean()
 
+    # Per-class accuracy, for EVERY residue in the code. Counting how many
+    # TRP were PREDICTED against how many EXIST would not do: the two
+    # marginals can match exactly while every individual call is wrong,
+    # which is the standard failure of comparing distributions instead of
+    # pairings. Precision and recall compare the pairing, and the count
+    # ratio is still recoverable from them as `recall / precision`.
+    #
+    #   recall/<res>    -- of the real ones, how many did we find
+    #   precision/<res> -- of the ones we called, how many were right.
+    #                      THIS is the degeneracy gauge: a collapse
+    #                      inflates the predicted class without finding any
+    #                      more of them, so precision falls while recall
+    #                      can even RISE.
+    #   n/<res>         -- the denominator, for the `split_n` reason: a
+    #                      precision of 1.000 over one residue is not a
+    #                      result. Mean count per diffusion sample.
+    #
+    # The sub-path (`recall/trp`, not `trp_recall`) is what keeps 60 keys
+    # readable: W&B cuts the section at the FIRST "/", so all three groups
+    # stay in `codebook/` while the UI still folds each into one list.
+    #
+    # Vectorised over classes deliberately. The per-class Python `.any()`
+    # this replaces forced a host sync per class per step, which is fine
+    # for 2 classes and not for 20; three `bincount`s and one `.tolist()`
+    # cost a single sync for the whole table.
+    #
+    # SKIPPED ENTIRELY when `per_class` is off, rather than computed and
+    # dropped: the three `bincount`s and the `.tolist()` sync are the only
+    # per-class cost there is, so the flag has to gate the computation to
+    # mean anything. Everything above this point is unaffected, which is
+    # what makes the two settings comparable on the headline numbers.
+    if per_class:
+        decoded_keep = decoded[:, keep].reshape(-1)
+        target_keep = target[:, keep].reshape(-1)
+        n_sample = float(decoded.shape[0])
+        n_classes = len(codebook.CODEWORD)
+
+        # `decoded` carries -1 for undecodable, and a target could in
+        # principle be UNK (20); both are outside the class range and belong
+        # to neither marginal. Excluded rather than clamped, which would pile
+        # them onto a real class and quietly deflate its precision.
+        ok_t = (target_keep >= 0) & (target_keep < n_classes)
+        ok_d = (decoded_keep >= 0) & (decoded_keep < n_classes)
+        n_tgt = torch.bincount(target_keep[ok_t], minlength=n_classes).float()
+        n_dec = torch.bincount(decoded_keep[ok_d], minlength=n_classes).float()
+        n_hit = torch.bincount(
+            target_keep[ok_t & ok_d & (target_keep == decoded_keep)],
+            minlength=n_classes).float()
+        # clamp(min=1) only guards the division; the counts below decide what
+        # is emitted at all, so a 0/1 here is never read.
+        recall = n_hit / n_tgt.clamp(min=1)
+        precision = n_hit / n_dec.clamp(min=1)
+
+        have_t, have_d = n_tgt.tolist(), n_dec.tolist()
+        for name, index in RESIDUE_CLASSES:
+            stats[f"{CODEBOOK_PREFIX}n/{name}"] = n_tgt[index] / n_sample
+            if have_t[index] > 0:
+                stats[f"{CODEBOOK_PREFIX}recall/{name}"] = recall[index]
+            if have_d[index] > 0:
+                # Omitted, not zero, when the class was never predicted --
+                # "never guessed TRP" is not "always guessed TRP wrongly".
+                # With 20 classes and ~50 designed residues a batch, most
+                # classes are absent from most steps, so this is the common
+                # path.
+                stats[f"{CODEBOOK_PREFIX}precision/{name}"] = precision[index]
+
     stats.update({
-        f"{RECOVERY_PREFIX}recovery": correct.float()[:, keep].mean(),
-        f"{RECOVERY_PREFIX}undecodable": (decoded == -1).float()[:, keep].mean(),
-        f"{RECOVERY_PREFIX}n_residues": torch.as_tensor(
+        f"{CODEBOOK_PREFIX}recovery": correct.float()[:, keep].mean(),
+        f"{CODEBOOK_PREFIX}undecodable": (decoded == -1).float()[:, keep].mean(),
+        f"{CODEBOOK_PREFIX}n_residues": torch.as_tensor(
             float(int(gradable.sum())), device=slots.device),
     })
     return stats
+
+
+def per_class_enabled(design_configs: Any) -> bool:
+    """Whether `data.design.per_class_metrics` asks for the per-class table.
+
+    Read from the config rather than carried on the mechanism, because
+    `identity.MECHANISMS` holds one SHARED instance per name -- an attribute
+    set there would be process-global and would leak between any two models
+    built in one process, which is exactly what the test suite does.
+
+    An absent config means the default, so a spec written before the flag
+    existed keeps its behaviour.
+    """
+    if design_configs is None:
+        return PER_CLASS_DEFAULT
+    getter = getattr(design_configs, "get", None)
+    value = (getter("per_class_metrics", None) if callable(getter)
+             else getattr(design_configs, "per_class_metrics", None))
+    return PER_CLASS_DEFAULT if value is None else bool(value)
 
 
 def maybe_codebook_recovery(
     mechanism: Any,
     pred_dict: Mapping[str, Any],
     input_feature_dict: Mapping[str, Any],
+    per_class: bool = PER_CLASS_DEFAULT,
 ) -> dict[str, torch.Tensor]:
     """`codebook_recovery` when the mechanism reads identity from coordinates.
 
     One call site in `Mol.main_train_loop` and one in the eval path, both
     asking the mechanism rather than testing a config string -- so adding a
     third mechanism needs no edit here.
+
+    `per_class` is passed in rather than read here: this function has no
+    config in scope, and `Mol` already resolved it once at construction.
     """
     if not getattr(mechanism, "reads_identity_from_coords", False):
         return {}
@@ -296,6 +616,7 @@ def maybe_codebook_recovery(
             atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
             design_mask=input_feature_dict["design_mask"],
             restype_clone=input_feature_dict["restype_clone"],
+            per_class=per_class,
         )
 
 
@@ -511,13 +832,13 @@ def design_rmsd(
         )
 
     stats = {
-        f"{RECOVERY_PREFIX}rmsd_designed": rmsd_designed.mean(),
-        f"{RECOVERY_PREFIX}rmsd_context": rmsd_context.mean(),
-        f"{RECOVERY_PREFIX}n_designed_atoms": torch.as_tensor(
+        f"{DESIGN_PREFIX}rmsd_designed": rmsd_designed.mean(),
+        f"{DESIGN_PREFIX}rmsd_context": rmsd_context.mean(),
+        f"{DESIGN_PREFIX}n_designed_atoms": torch.as_tensor(
             float(int(designed.sum(-1).to(torch.float).mean())),
             device=pred.device,
         ),
-        f"{RECOVERY_PREFIX}n_context_chains": torch.as_tensor(
+        f"{DESIGN_PREFIX}n_context_chains": torch.as_tensor(
             float(n_chains), device=pred.device),
     }
 
@@ -530,7 +851,7 @@ def design_rmsd(
         if int(ca.sum(-1).min()) > 0:
             err = torch.square(transformed - true).sum(dim=-1)  # [S, N_atom]
             ca_f = ca.to(err.dtype)
-            stats[f"{RECOVERY_PREFIX}rmsd_designed_ca"] = (
+            stats[f"{DESIGN_PREFIX}rmsd_designed_ca"] = (
                 ((err * ca_f).sum(-1) / ca_f.sum(-1)).sqrt().mean()
             )
 

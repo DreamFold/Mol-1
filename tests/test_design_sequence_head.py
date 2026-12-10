@@ -263,10 +263,6 @@ class TestPredDictKey(unittest.TestCase):
         self.assertEqual(LOGITS_KEY, "design_restype_logits")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @unittest.skipUnless(os.environ.get("MOL_SLOW_TESTS"),
                      "builds the full 577M model twice (~160s); "
                      "set MOL_SLOW_TESTS=1")
@@ -410,3 +406,7 @@ class TestLossWiring(unittest.TestCase):
         cum.backward()
         for name, param in head.named_parameters():
             self.assertIsNotNone(param.grad, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

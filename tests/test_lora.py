@@ -359,10 +359,6 @@ class TestConfigValidation(unittest.TestCase):
         self.assertEqual(lora.LoRAConfig.from_dict(cfg.to_dict()), cfg)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestTargetSets(unittest.TestCase):
     """The `lora.targets` config string, resolved in one place.
 
@@ -528,3 +524,7 @@ class TestAtomInputProjection(unittest.TestCase):
         from mol.config.base import basic_configs
 
         self.assertIs(basic_configs["lora"]["train_atom_inputs"], False)
+
+
+if __name__ == "__main__":
+    unittest.main()

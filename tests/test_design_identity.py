@@ -113,6 +113,11 @@ class TestMutualExclusion(unittest.TestCase):
         parsed.data.design.codebook_reference = over.pop("reference", "zero")
         parsed.design_sequence_head.enable = over.pop("head", False)
         parsed.loss.weight.design_sequence = over.pop("alpha", 0.0)
+        # `design_mask_channel` is on by default and adds state-dict keys the
+        # released checkpoint lacks, so check_config refuses a strict load.
+        # These tests are about the identity mechanism, not about loading, so
+        # they opt out the way a real design run does.
+        parsed.load_strict = over.pop("load_strict", False)
         return parsed
 
     def test_codebook_with_the_head_on_is_refused(self):
@@ -129,11 +134,20 @@ class TestMutualExclusion(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_config(self._configs(alpha=1.0))
 
-    def test_codebook_without_blanking_is_refused(self):
+    def test_codebook_without_blanking_warns_rather_than_raising(self):
+        """It used to raise. It cannot any more: `identity` ships as
+        "codebook", so raising would make every ordinary folding run -- which
+        leaves `data.design.enable` at its own default of False -- refuse to
+        start. The combination is dormant rather than wrong (nothing is
+        blanked, so nothing is ever encoded), and a warning still catches the
+        case the guard was written for: codebook set, blanker forgotten."""
         from mol.design import check_config
 
-        with self.assertRaises(ValueError):
-            check_config(self._configs(blanking=False))
+        with self.assertLogs("mol.design", level="WARNING") as caught:
+            reported = check_config(self._configs(blanking=False))
+        self.assertIn("data.design.enable", "\n".join(caught.output))
+        # ...and it must not claim the codebook is running.
+        self.assertFalse(reported["codebook"])
 
     def test_an_unknown_identity_is_refused(self):
         from mol.design import check_config
@@ -163,10 +177,6 @@ class TestMutualExclusion(unittest.TestCase):
         out = check_config(self._configs())
         self.assertTrue(out["codebook"])
         self.assertFalse(out["sequence_head"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestAtomInputEmaGuard(unittest.TestCase):
@@ -215,3 +225,7 @@ class TestAtomInputEmaGuard(unittest.TestCase):
         from mol.design import check_config
 
         check_config(self._configs(False, ["lora_", "design_mask_channel"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

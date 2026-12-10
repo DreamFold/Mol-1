@@ -1,9 +1,20 @@
-"""The antibody-design config switches, and the promise that they are off.
+"""The antibody-design config switches, and which of them are off.
 
-Task 1 of Stage 1. These tests assert one thing above all: a run that does
-not ask for design behaves exactly as it did before the design code existed.
-That is what lets the released `mol-1-base` checkpoint keep loading with
-`load_strict: True` for everyone else.
+Task 1 of Stage 1. The original promise was that EVERY switch defaults off,
+so a run that does not ask for design behaves exactly as it did before the
+design code existed, and the released `mol-1-base` checkpoint keeps loading
+with `load_strict: True`.
+
+That promise now has one stated exception: `design_mask_channel` ships ON.
+This is the generative fork, and a design run with no way to say WHICH
+residues it is designing has only `restype == UNK` to go on -- which also
+means unresolved, untypeable and ligand atom. The channel adds state-dict
+keys the released checkpoint lacks, so `load_strict` ships False to match,
+and `check_missing_keys()` after the load re-narrows it to exactly the
+enabled modules' own weights. See
+`TestDefaultsAreOff.test_the_non_strict_load_is_narrowed_back_down`, and
+`test_turning_the_mask_channel_off_is_a_complete_no_op` for the route back
+to stock behaviour.
 """
 
 import pathlib
@@ -56,6 +67,48 @@ class TestDefaultsAreOff(unittest.TestCase):
         # If this ever flips, a genuine architecture mismatch stops being an
         # exception and becomes a model that trains badly for a day.
         self.assertTrue(self.cfg.load_strict)
+
+    def test_the_two_defaults_deliberately_disagree(self):
+        """`load_strict` is True and `design_mask_channel` is on, and those
+        two cannot both be honoured -- the channel adds state-dict keys the
+        released checkpoint has no weights for.
+
+        That is the intended state, not an oversight. It means a run loading
+        `mol-1-base` has to pass `--load_strict false` out loud instead of
+        inheriting a loose load it never asked for, and every path that has
+        NOT opted out -- inference included -- keeps raising on a real
+        architecture mismatch. `check_config` turns the clash into a startup
+        error carrying the fix; this test pins that it is a clash on purpose.
+        """
+        from mol.design import DesignConfigError, check_config
+
+        self.assertTrue(self.cfg.load_strict)
+        self.assertTrue(self.cfg.design_mask_channel.enable)
+        with self.assertRaises(DesignConfigError) as caught:
+            check_config(build())
+        self.assertIn("load_strict", str(caught.exception))
+
+    def test_the_backstop_exists_for_runs_that_do_opt_out(self):
+        """`--load_strict false` is blunt on its own, so the loader narrows
+        it back down straight afterwards."""
+        import inspect
+
+        from mol.runner import train as train_module
+
+        self.assertIn("check_missing_keys", inspect.getsource(train_module),
+                      "the backstop that a non-strict load relies on is gone")
+
+    def test_a_stray_missing_key_is_still_refused(self):
+        """The backstop itself, not just its presence in the source."""
+        from mol.design.sequence_head import check_missing_keys
+
+        # A key belonging to an enabled module: allowed.
+        check_missing_keys(["design_mask_channel.proj.weight"], [],
+                           prefix=["design_mask_channel"])
+        # Anything else: refused, which is the half strict loading used to do.
+        with self.assertRaises(ValueError):
+            check_missing_keys(["pairformer.blocks.3.attn.q.weight"], [],
+                               prefix=["design_mask_channel"])
 
     def test_untouched_loss_weights_keep_their_values(self):
         self.assertEqual(self.cfg.loss.weight.alpha_diffusion, 4.0)
@@ -134,10 +187,6 @@ class TestModelConfigInteraction(unittest.TestCase):
             self.assertNotIn(key, preset)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestPreflight(unittest.TestCase):
     """`mol.design.check_config` -- every case here is otherwise silent.
 
@@ -146,10 +195,27 @@ class TestPreflight(unittest.TestCase):
     `MolTrainer.__init__` before anything is built.
     """
 
-    def test_all_off_is_a_no_op(self):
+    def test_the_shipped_defaults_are_the_mask_channel_and_nothing_else(self):
+        """`design_mask_channel` is on by default in this fork; every other
+        design switch is still off.
+
+        `--load_strict false` has to be spelled out to get this far, because
+        the channel and the strict default deliberately clash -- see
+        `TestDefaultsAreOff.test_the_two_defaults_deliberately_disagree`."""
         from mol.design import check_config
-        self.assertEqual(check_config(build()),
-                         {"sequence_head": False, "lora": False, "mask_channel": False, "epitope": False, "codebook": False})
+        self.assertEqual(check_config(build("--load_strict false")),
+                         {"sequence_head": False, "lora": False,
+                          "mask_channel": True, "epitope": False,
+                          "codebook": False})
+
+    def test_turning_the_mask_channel_off_is_a_complete_no_op(self):
+        """The route back to a stock Mol-1 that loads strictly."""
+        from mol.design import check_config
+        self.assertEqual(
+            check_config(build("--design_mask_channel.enable false "
+                               "--load_strict true")),
+            {"sequence_head": False, "lora": False, "mask_channel": False,
+             "epitope": False, "codebook": False})
 
     def test_loss_weight_without_a_head_raises(self):
         # Nothing would ever emit sequence logits.
@@ -159,10 +225,14 @@ class TestPreflight(unittest.TestCase):
 
     def test_enabling_a_module_under_strict_loading_raises(self):
         # New modules add state-dict keys the released checkpoint lacks.
+        # `--load_strict true` is spelled out on both arms: it is no longer
+        # the default, so leaving it off would test nothing.
         from mol.design import DesignConfigError, check_config
         with self.assertRaises(DesignConfigError):
             check_config(build("--design_sequence_head.enable true "
-                               "--loss.weight.design_sequence 0.5"))
+                               "--data.design.identity sequence "
+                               "--loss.weight.design_sequence 0.5 "
+                               "--load_strict true"))
         with self.assertRaises(DesignConfigError):
             check_config(build("--lora.enable true --load_strict true"))
 
@@ -184,7 +254,7 @@ class TestPreflight(unittest.TestCase):
         out = check_config(build("--design_sequence_head.enable true "
                                  "--loss.weight.design_sequence 0.5 "
                                  "--load_strict false --ema_decay 0.999"))
-        self.assertEqual(out, {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False, "codebook": False})
+        self.assertEqual(out, {"sequence_head": True, "lora": False, "mask_channel": True, "epitope": False, "codebook": False})
 
     def test_a_correct_design_config_passes(self):
         from mol.design import check_config
@@ -192,8 +262,8 @@ class TestPreflight(unittest.TestCase):
             "--design_sequence_head.enable true --lora.enable true "
             "--loss.weight.design_sequence 0.5 --load_strict false "
             "--ema_decay 0.999 "
-            "--ema_mutable_param_keywords lora_,design_sequence_head"))
-        self.assertEqual(out, {"sequence_head": True, "lora": True, "mask_channel": False, "epitope": False, "codebook": False})
+            "--ema_mutable_param_keywords lora_,design_sequence_head,design_mask_channel"))
+        self.assertEqual(out, {"sequence_head": True, "lora": True, "mask_channel": True, "epitope": False, "codebook": False})
 
     def test_a_head_with_zero_weight_warns_but_does_not_raise(self):
         # The design_sequence = 0 A/B control is a legitimate configuration.
@@ -207,8 +277,13 @@ class TestPreflight(unittest.TestCase):
 class TestPreflightTask5(unittest.TestCase):
     """Guards added with the sequence head (Task 5)."""
 
+    #: `identity` is named, not left to the default. It now ships as
+    #: "codebook", and the codebook and the head are two mechanisms for one
+    #: quantity -- check_config refuses them together. A Task-5 config is by
+    #: definition the head arm, so it has to say so.
     BASE = ("--design_sequence_head.enable true --load_strict false "
-            "--loss.weight.design_sequence 0.5 --data.design.enable true ")
+            "--loss.weight.design_sequence 0.5 --data.design.enable true "
+            "--data.design.identity sequence ")
 
     def test_use_coordinates_is_refused_while_geometry_is_unported(self):
         # Otherwise the head is built with c_geom=0 and the flag is a lie.
@@ -231,13 +306,14 @@ class TestPreflightTask5(unittest.TestCase):
         with self.assertLogs("mol.design", level="WARNING") as logged:
             check_config(build("--design_sequence_head.enable true "
                                "--load_strict false "
+                               "--data.design.identity sequence "
                                "--loss.weight.design_sequence 0.5"))
         self.assertIn("0.0", "".join(logged.output))
 
     def test_the_full_task5_config_passes(self):
         from mol.design import check_config
         self.assertEqual(check_config(build(self.BASE)),
-                         {"sequence_head": True, "lora": False, "mask_channel": False, "epitope": False, "codebook": False})
+                         {"sequence_head": True, "lora": False, "mask_channel": True, "epitope": False, "codebook": False})
 
 
 class TestPreflightFvTrim(unittest.TestCase):
@@ -249,7 +325,11 @@ class TestPreflightFvTrim(unittest.TestCase):
     implies. Measured on xid 389: not one residue trimmed in 44 samples.
     """
 
-    ON = "--data.design.enable true --data.design.crop_to_fv true "
+    # `--load_strict false` because `design_mask_channel` is on by default
+    # and adds keys the released checkpoint lacks. These tests are about the
+    # Fv trim, so they opt out the way a real design run does.
+    ON = ("--data.design.enable true --data.design.crop_to_fv true "
+          "--load_strict false ")
 
     def test_crop_to_fv_without_a_spans_path_is_refused(self):
         from mol.design import DesignConfigError, check_config
@@ -274,14 +354,21 @@ class TestPreflightFvTrim(unittest.TestCase):
 
     def test_turning_the_trim_off_passes(self):
         from mol.design import check_config
-        check_config(build("--data.design.enable true "
+        check_config(build("--data.design.enable true --load_strict false "
                            "--data.design.crop_to_fv false"))
 
     def test_the_guard_is_silent_when_blanking_is_off(self):
-        """A folding run carries the default `crop_to_fv: True` and has no
-        blanker, so it must not be refused."""
+        """A plain folding run has no blanker, so the trim guard must not
+        fire whatever `crop_to_fv` says.
+
+        The mask channel is switched off here to make it a plain folding run
+        in the full sense -- on, it would be refused for the unrelated
+        strict-load reason and this test would pass without ever reaching
+        the guard it is about.
+        """
         from mol.design import check_config
-        check_config(build(""))
+        check_config(build("--design_mask_channel.enable false "
+                           "--data.design.crop_to_fv true"))
 
 
 class TestPreflightLoRA(unittest.TestCase):
@@ -298,7 +385,7 @@ class TestPreflightLoRA(unittest.TestCase):
         from mol.design import check_config
         for targets in ("attention", "attention+transitions"):
             out = check_config(build(self.BASE + f"--lora.targets {targets}"))
-            self.assertEqual(out, {"sequence_head": False, "lora": True, "mask_channel": False, "epitope": False, "codebook": False})
+            self.assertEqual(out, {"sequence_head": False, "lora": True, "mask_channel": True, "epitope": False, "codebook": False})
 
     def test_a_zero_rank_is_refused(self):
         from mol.design import DesignConfigError, check_config
@@ -344,3 +431,7 @@ class TestWandbConfigIsReadable:
         for key in ("lora", "design_sequence_head", "loss", "lr", "data"):
             assert key in d, key
         assert isinstance(d["lora"]["rank"], int)       # values, not YAML text
+
+
+if __name__ == "__main__":
+    unittest.main()

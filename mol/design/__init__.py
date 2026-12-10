@@ -73,6 +73,41 @@ def check_config(configs: Any) -> dict[str, bool]:
 
     codebook = identity == "codebook"
 
+    # Same silent-fallback argument again: `blank_sample` raises on an
+    # unknown task_mode, but it does so on the first sample a WORKER draws,
+    # which is after the cluster has spun up and the checkpoint has loaded.
+    # Checking here fails at submit instead.
+    from mol.design.blank import TASK_MODES
+
+    task_mode = str(_get(configs, "data", "design", "task_mode",
+                         default="abselector") or "abselector")
+    if task_mode not in TASK_MODES:
+        raise ValueError(
+            f"data.design.task_mode is {task_mode!r}; choose "
+            f"'abselector' (antibody CDR tasks only) or 'generate' "
+            f"(also designs a random span on a full_fold sample)")
+
+    if task_mode == "generate":
+        rate = float(_get(configs, "data", "design", "full_fold_design_rate",
+                          default=0.3))
+        lo = int(_get(configs, "data", "design", "full_fold_span_min", default=5))
+        hi = int(_get(configs, "data", "design", "full_fold_span_max", default=30))
+        if not 0.0 <= rate <= 1.0:
+            raise ValueError(
+                f"data.design.full_fold_design_rate is {rate}; it is a "
+                f"probability and must be in [0, 1]")
+        if lo < 1 or hi < lo:
+            raise ValueError(
+                f"data.design.full_fold_span_min/max are {lo}/{hi}; need "
+                f"1 <= min <= max")
+        if rate == 0.0:
+            # Not an error -- a deliberate control arm. But it makes
+            # `generate` behave exactly as `abselector`, and a reader of the
+            # W&B config would have no way to know that was intended.
+            logger.warning(
+                "data.design.task_mode='generate' with full_fold_design_rate=0 "
+                "is identical to 'abselector'; no full_fold sample will design")
+
     # Same silent-fallback argument as `identity` above: an unrecognised
     # value would fall through to the zero arm and the run would train a
     # reference geometry nobody asked for, with nothing in the log saying so.
@@ -116,6 +151,21 @@ def check_config(configs: Any) -> dict[str, bool]:
             )
 
 
+    if codebook and not blanking:
+        # `identity` is the design block's OWN setting and the blanker is
+        # what reads it, so with `data.design.enable=False` it is dormant,
+        # not wrong -- nothing is ever encoded and the run is plain folding.
+        # This used to raise. It cannot any more: `identity` ships as
+        # "codebook", so raising here would make every non-design run refuse
+        # to start. Demoted to a warning, which still catches the case the
+        # guard was written for ("I set codebook and forgot to enable the
+        # blanker") without holding ordinary folding hostage to a default.
+        logger.warning(
+            "data.design.identity='codebook' but data.design.enable is "
+            "False, so nothing is blanked and the codebook never runs. "
+            "This is plain folding; set data.design.enable=True to design.")
+        codebook = False
+
     if not (head or lora or alpha or mask_channel or epitope or codebook):
         return {"sequence_head": False, "lora": False, "mask_channel": False,
                 "epitope": False, "codebook": False}
@@ -135,12 +185,6 @@ def check_config(configs: Any) -> dict[str, bool]:
                 "data.design.identity='codebook' with "
                 "loss.weight.design_sequence=%r, but the codebook emits no "
                 "logits so that term can never fire. Set it to 0." % alpha)
-        if not blanking:
-            raise ValueError(
-                "data.design.identity='codebook' needs data.design.enable="
-                "True; the 14-slot layout is built by the blanker, so with "
-                "blanking off nothing is ever encoded.")
-
         # A codeword whose atom count disagrees with the CCD produces a
         # residue that can never decode. Catch it here, not 2,000 steps in.
         from mol.design.codebook import validate_against_ccd
@@ -280,6 +324,23 @@ def check_config(configs: Any) -> dict[str, bool]:
     # New modules add state-dict keys the released checkpoint has no weights
     # for, so a strict load raises. Say so here, with the fix, rather than
     # letting torch raise a 4000-key diff at minute two.
+    #
+    # THIS FIRES ON THE SHIPPED DEFAULTS, and that is deliberate.
+    # `design_mask_channel` ships ON -- this is the generative fork, and a
+    # design run with no way to say WHICH residues it is designing has only
+    # `restype == UNK` to go on, which also means unresolved, untypeable and
+    # ligand atom. `load_strict` ships True. The two cannot both be honoured,
+    # so the bare default config refuses to start and names the fix.
+    #
+    # The alternative was to ship `load_strict: False` and let the pair agree.
+    # Rejected: that hands every path a loose load it never asked for,
+    # including inference (`mol/runner/inference.py:147`), where a genuine
+    # architecture mismatch would stop being an exception and become a model
+    # that scores badly for a day. Making each run opt out in writing keeps
+    # the refusal where a mismatch is still possible.
+    # `config/train/sft.yaml` opts out; `train.py` then calls
+    # `sequence_head.check_missing_keys()` straight after the load, which
+    # permits only the ENABLED modules' own keys -- narrower than strict was.
     if (head or lora or mask_channel or epitope) and strict:
         raise DesignConfigError(
             "design_sequence_head and/or lora are enabled, which add state-dict "

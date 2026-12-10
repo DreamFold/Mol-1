@@ -52,6 +52,7 @@ basic_configs = {
     # the released weights, so only a run that asks for it gets random init.
     "load_checkpoint_path": "",
     "load_ema_checkpoint_path": "",
+    # Clashes with design_mask_channel on purpose -- see mol/design/__init__.py.
     "load_strict": True,
     # For SFT: Antibody CDR design.
     "design_sequence_head": {
@@ -61,11 +62,9 @@ basic_configs = {
         "use_coordinates": False,
         "knn": 16,
     },
-    # For SFT: tell the model WHICH residues it is designing. Without it the
-    # only cue is restype == UNK, which also means unresolved / untypeable /
-    # ligand atom.
+    # Which residues the model is designing. On: this is the generative fork.
     "design_mask_channel": {
-        "enable": False,
+        "enable": True,
         "n_classes": 2,
     },
     # For SFT: tell the model WHERE on the antigen to bind. Without it the

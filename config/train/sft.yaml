@@ -57,13 +57,8 @@ flags:
   design_mask_channel.enable: true
 
   # -- what makes this a design run
-  design_sequence_head.enable: true
-  loss.weight.design_sequence: 1.0
-  data.design.enable: true
-  # The Fv trim, on with the table it needs. check_config refuses one
-  # without the other, so these two move together.
-  data.design.crop_to_fv: true
-  data.design.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
+  design_sequence_head.enable: false
+  loss.weight.design_sequence: 0.0
   lora.enable: true
   lora.rank: 16
   lora.targets: attention
@@ -84,6 +79,14 @@ flags:
   #    does not have -- and an antibody has no RNA to align anyway.
   data.msa.enable_prot_msa: false
   data.template.enable_prot_template: false
+  # The Fv trim, on with the table it needs. check_config refuses one
+  # without the other, so these two move together.
+  data.design.enable: true
+  data.design.crop_to_fv: true
+  data.design.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
+  data.train_sets:
+    - design_train
+  data.test_sets: []
 
   # -- new modules add state-dict keys the released checkpoint lacks
   load_strict: false
@@ -97,11 +100,4 @@ flags:
     - design_mask_channel
     - design_epitope_channel
 
-  # -- the data. `design_train` is declared in mol/config/data.py beside the
-  # other datasets, so its paths follow MOL_ROOT_DIR and the run's own config
-  # records WHICH dataset it used rather than a PDB name with overridden
-  # paths underneath it.
-  data.train_sets:
-    - design_train
-  data.test_sets: []
   dtype: bf16

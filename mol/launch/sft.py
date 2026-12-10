@@ -103,11 +103,15 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     Repeating the two cheapest checks here saves a cluster spin-up, and they are
     the two whose symptom is a healthy-looking loss curve.
     """
-    def on(key: str) -> bool:
-        return str(flags.get(key, "false")).lower() in ("true", "1", "yes")
+    # `default` must be whatever `mol/config/base.py` ships, because an
+    # omitted flag means "the worker will use the default", not "off". Get
+    # that wrong and this check silently disagrees with the run it is
+    # checking -- which is the one failure mode a preflight cannot have.
+    def on(key: str, default: str = "false") -> bool:
+        return str(flags.get(key, default)).lower() in ("true", "1", "yes")
 
     head, lora = on("design_sequence_head.enable"), on("lora.enable")
-    mask_channel = on("design_mask_channel.enable")
+    mask_channel = on("design_mask_channel.enable", default="true")
     epitope = on("design_epitope_channel.enable")
     atom_inputs = on("lora.train_atom_inputs")
 
@@ -152,6 +156,10 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     if not (head or lora or mask_channel or epitope):
         return
 
+    # Same rule as `on` above: the fallback tracks the shipped default, which
+    # is True. So a spec that says nothing about `load_strict` is refused --
+    # correctly, since the mask channel is on and a strict load of
+    # `mol-1-base` would raise on the worker.
     if str(flags.get("load_strict", "true")).lower() not in ("false", "0", "no"):
         raise LaunchConfigError(
             "a design module (sequence head, LoRA, design-mask or epitope "

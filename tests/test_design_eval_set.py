@@ -143,10 +143,6 @@ class TestHoldoutIsActuallyHeldOut(unittest.TestCase):
                          "these ids are in BOTH the eval and training sets")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestEvalProducesDesignNumbers(unittest.TestCase):
     """The eval path must emit sequence logits, or `design_eval` is useless.
 
@@ -385,4 +381,19 @@ class TestEvalMetricNamespace(unittest.TestCase):
         from mol.runner.train import design_metric_name
 
         self.assertEqual(design_metric_name("design_sequence_loss/recovery"),
-                         "recovery")
+                         ("design", "recovery"))
+
+    def test_the_eval_path_discards_the_namespace(self):
+        """Everything evaluated goes under `eval/` whichever section its
+        training twin lives in, so the codebook decode reads as
+        `eval/count_exact` rather than `eval/codebook/count_exact`."""
+        import inspect
+
+        from mol.runner.train import MolTrainer
+
+        src = inspect.getsource(MolTrainer._evaluate)
+        self.assertIn("renamed[1] if renamed is not None else key", src)
+
+
+if __name__ == "__main__":
+    unittest.main()

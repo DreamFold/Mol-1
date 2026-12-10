@@ -563,11 +563,15 @@ class TestEndToEnd(unittest.TestCase):
         At crop 192: the default mode keeps 0 of 14 marks, `paratope+epitope`
         keeps 14 of 14.
         """
+        # `paratope` is named rather than left to the default: the default
+        # is now `paratope+epitope`, so relying on it would compare a mode
+        # with itself and the test would pass while asserting nothing.
         default = self._audit(crop_size=self.CROP_WHERE_MODES_DIFFER,
                               **{"data.design.specify_binding": 1.0,
                                  "data.design.specify_not_binding": 0.0,
                                  "data.design.specify_binding_not_binding": 0.0,
-                                 "data.design.specify_none": 0.0})
+                                 "data.design.specify_none": 0.0,
+                                 "data.design.crop_mode": "paratope"})
         epitope = self._audit(crop_size=self.CROP_WHERE_MODES_DIFFER,
                               **{"data.design.specify_binding": 1.0,
                                  "data.design.specify_not_binding": 0.0,
@@ -579,10 +583,6 @@ class TestEndToEnd(unittest.TestCase):
         self.assertLess(default.tally.count("binding.survived_crop"), marked)
         self.assertEqual(epitope.tally.count("binding.survived_crop"),
                          epitope.tally.count("binding.marked"))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestMetricNamespace(unittest.TestCase):
@@ -598,13 +598,17 @@ class TestMetricNamespace(unittest.TestCase):
     def test_design_metrics_are_renamed_and_the_prefix_dropped(self):
         from mol.runner.train import design_metric_name
 
+        # Returns (namespace, short key): the namespace is part of the
+        # answer because the codebook decode goes to `codebook/` while the
+        # sequence head stays in `design/`.
         self.assertEqual(design_metric_name("design_sequence_loss"),
-                         "sequence_loss")
+                         ("design", "sequence_loss"))
         self.assertEqual(design_metric_name("weighted_design_sequence_loss"),
-                         "weighted_sequence_loss")
+                         ("design", "weighted_sequence_loss"))
         for sub in ("recovery", "perplexity", "n_residues"):
             self.assertEqual(
-                design_metric_name(f"design_sequence_loss/{sub}"), sub,
+                design_metric_name(f"design_sequence_loss/{sub}"),
+                ("design", sub),
                 f"{sub} should lose the redundant prefix, since the "
                 f"namespace already carries it")
 
@@ -634,3 +638,7 @@ class TestMetricNamespace(unittest.TestCase):
 
         sample = next(iter(DesignAudit({}).metrics()))
         self.assertTrue(sample.startswith(f"{DESIGN_METRIC_NAMESPACE}/"))
+
+
+if __name__ == "__main__":
+    unittest.main()

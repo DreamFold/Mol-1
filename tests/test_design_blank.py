@@ -548,10 +548,6 @@ class TestReferenceConformerLeak(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(array.ref_pos)[ch == "A"], antigen)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # Real heavy-atom counts, so a residue actually matches its codeword. The
 # names past the backbone do not matter to the codebook -- only how many
 # there are and that they sit away from the backbone -- so they are
@@ -742,3 +738,360 @@ class TestCodebookIdentity(unittest.TestCase):
         np.testing.assert_array_equal(
             np.asarray(plain["atom_array"].atom_name),
             np.asarray(other["atom_array"].atom_name))
+
+class _CountingRng:
+    """Wraps an RNG and counts how many draws came out of it.
+
+    The replay guarantee is about the NUMBER and ORDER of draws, not just
+    the result: an extra draw anywhere shifts every seeded decision after
+    it, so a run started before `task_mode` existed would stop reproducing.
+    """
+
+    def __init__(self, inner):
+        self._inner, self.draws = inner, 0
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)
+        if not callable(attr):
+            return attr
+
+        def counted(*a, **kw):
+            self.draws += 1
+            return attr(*a, **kw)
+
+        return counted
+
+
+def long_chain(n=60, chain="B"):
+    """One protein chain with no antibody annotation, long enough to span."""
+    return make_system(
+        [(chain, i, "SER", 0) for i in range(1, n + 1)], [])
+
+
+class TestGenerateMode(unittest.TestCase):
+    """`task_mode="generate"` lets a full_fold sample design a random span.
+
+    The point is supervision from structures that have no CDR table at all
+    -- under `abselector` those can only ever fold, so a prior-preservation
+    set contributes nothing to the design objective.
+    """
+
+    def test_abselector_is_the_default(self):
+        import inspect
+        self.assertEqual(
+            inspect.signature(blank_sample).parameters["task_mode"].default,
+            "abselector")
+
+    def test_an_unknown_mode_raises_rather_than_falling_back(self):
+        with self.assertRaises(ValueError) as caught:
+            blank_sample(one_fab(), rng(), ONLY_FOLD, task_mode="generative")
+        self.assertIn("task_mode", str(caught.exception))
+
+    # --- the guarantee that old runs still replay ---------------------------
+
+    def test_abselector_leaves_full_fold_untouched(self):
+        d = one_fab()
+        n = len(d["atom_array"])
+        r = blank_sample(d, rng(0), ONLY_FOLD, task_mode="abselector")
+        self.assertEqual(r.blanked_residues, 0)
+        self.assertEqual(len(d["atom_array"]), n)
+
+    def test_abselector_draws_nothing_on_a_structure_with_no_antibody(self):
+        """The early return must stay free. Anything drawn here would shift
+        every later decision for every non-antibody sample in the set."""
+        counter = _CountingRng(rng(0))
+        blank_sample(long_chain(), counter, ONLY_FOLD, task_mode="abselector")
+        self.assertEqual(counter.draws, 0)
+
+    def test_generate_does_not_disturb_loop_design(self):
+        """Same seed, same erasure. The two modes differ on full_fold only,
+        so a `generate` run must stay comparable to an `abselector` one on
+        the task they share."""
+        for seed in range(12):
+            a = blank_sample(one_fab(), rng(seed), ONLY_DESIGN,
+                             task_mode="abselector")
+            g = blank_sample(one_fab(), rng(seed), ONLY_DESIGN,
+                             task_mode="generate", full_fold_design_rate=1.0)
+            self.assertEqual((a.mode, a.window), (g.mode, g.window), seed)
+            np.testing.assert_array_equal(a.design_mask, g.design_mask)
+
+    def test_generate_does_not_disturb_loop_fold(self):
+        """Only full_fold gained a design path; loop_fold is unchanged."""
+        schedule = TaskSchedule({"loop_fold": 1.0})
+        g = blank_sample(one_fab(), rng(0), schedule, task_mode="generate",
+                         full_fold_design_rate=1.0)
+        self.assertEqual(g.blanked_residues, 0)
+        self.assertFalse(g.design_mask.any())
+
+    # --- what generate actually adds ----------------------------------------
+
+    def test_generate_designs_a_full_fold_sample(self):
+        d = one_fab()
+        r = blank_sample(d, rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, full_fold_span_min=2,
+                         full_fold_span_max=4, mask_full_prob=1.0)
+        self.assertEqual(r.mode, "full_fold")
+        self.assertGreater(r.blanked_residues, 0)
+        self.assertTrue(r.design_mask.any())
+
+    def test_generate_designs_a_structure_with_no_antibody(self):
+        """The case `abselector` cannot reach at all."""
+        r = blank_sample(long_chain(), rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, mask_full_prob=1.0)
+        self.assertEqual(r.mode, "full_fold")
+        self.assertEqual(r.instance, -1)
+        self.assertGreater(r.blanked_residues, 0)
+
+    def test_the_crop_masks_are_absent_without_an_antibody(self):
+        """There is no Fv to bank and no paratope to centre on, so
+        `design_mask` alone is the task mask."""
+        r = blank_sample(long_chain(), rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0)
+        self.assertIsNone(r.keep_mask)
+        self.assertIsNone(r.centre_mask)
+
+    # --- the rate -----------------------------------------------------------
+
+    def test_rate_zero_never_designs(self):
+        for seed in range(25):
+            r = blank_sample(long_chain(), rng(seed), ONLY_FOLD,
+                             task_mode="generate", full_fold_design_rate=0.0)
+            self.assertEqual(r.blanked_residues, 0)
+
+    def test_rate_one_always_designs(self):
+        for seed in range(25):
+            r = blank_sample(long_chain(), rng(seed), ONLY_FOLD,
+                             task_mode="generate", full_fold_design_rate=1.0,
+                             mask_full_prob=1.0)
+            self.assertGreater(r.blanked_residues, 0)
+
+    def test_an_intermediate_rate_lands_near_its_target(self):
+        """The knob that keeps full_fold a prior-erosion guard. If it did
+        not bite, nothing in the schedule would be plain folding."""
+        hits = sum(blank_sample(long_chain(), rng(seed), ONLY_FOLD,
+                                task_mode="generate",
+                                full_fold_design_rate=0.3).blanked_residues > 0
+                   for seed in range(300))
+        self.assertGreater(hits / 300, 0.2)
+        self.assertLess(hits / 300, 0.4)
+
+    # --- the span -----------------------------------------------------------
+
+    def test_the_span_honours_its_bounds(self):
+        for lo, hi in ((3, 5), (10, 10), (20, 40)):
+            sizes = []
+            for seed in range(20):
+                r = blank_sample(long_chain(), rng(seed), ONLY_FOLD,
+                                 task_mode="generate",
+                                 full_fold_design_rate=1.0,
+                                 full_fold_span_min=lo, full_fold_span_max=hi)
+                if r.blanked_of_window:
+                    sizes.append(r.blanked_of_window[1])
+            self.assertTrue(sizes, f"nothing designed for [{lo}, {hi}]")
+            self.assertGreaterEqual(min(sizes), lo)
+            self.assertLessEqual(max(sizes), hi)
+
+    def test_a_chain_too_short_to_span_designs_nothing(self):
+        """Honest refusal rather than a silently shortened span -- a span
+        below the configured minimum is not the task that was asked for."""
+        r = blank_sample(long_chain(n=4), rng(0), ONLY_FOLD,
+                         task_mode="generate", full_fold_design_rate=1.0,
+                         full_fold_span_min=20, full_fold_span_max=30)
+        self.assertEqual(r.blanked_residues, 0)
+        self.assertTrue(any("designable" in n for n in r.notes), r.notes)
+
+    def test_the_span_is_contiguous_and_within_one_chain(self):
+        """Every real design task is a contiguous stretch of one chain.
+        Scattered positions would train a conditional never queried, and a
+        span across a boundary would imply a bond that does not exist."""
+        system = make_system(
+            [("B", i, "SER", 0) for i in range(1, 31)]
+            + [("C", i, "SER", 0) for i in range(1, 31)], [])
+        r = blank_sample(system, rng(3), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, mask_full_prob=1.0,
+                         full_fold_span_min=5, full_fold_span_max=10)
+        array = system["atom_array"]
+        designed = np.asarray(array.res_name).astype(str) == BLANK_RESNAME
+        self.assertTrue(designed.any())
+        chains = set(np.asarray(array.chain_id).astype(str)[designed])
+        self.assertEqual(len(chains), 1, f"span crossed chains: {chains}")
+        seqs = sorted({int(s) for s in
+                       np.asarray(array.label_seq_id)[designed]})
+        self.assertEqual(seqs, list(range(seqs[0], seqs[0] + len(seqs))),
+                         "span is not contiguous")
+
+    # --- the masks stay coherent -------------------------------------------
+
+    def test_restype_clone_is_set_exactly_where_design_mask_is(self):
+        """The invariant the whole feature rests on: `design_mask` means
+        "blanked AND graded". If a token were marked without being erased,
+        the model would be graded for copying an identity it can still see.
+        """
+        r = blank_sample(long_chain(), rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, mask_full_prob=1.0)
+        graded = r.restype_clone != IGNORE_INDEX
+        np.testing.assert_array_equal(graded, r.design_mask)
+
+    def test_a_designed_residue_is_renamed_and_trimmed(self):
+        system = long_chain()
+        before = len(system["atom_array"])
+        r = blank_sample(system, rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, mask_full_prob=1.0,
+                         full_fold_span_min=5, full_fold_span_max=5)
+        array = system["atom_array"]
+        names = np.asarray(array.res_name).astype(str)
+        self.assertEqual(int((names == BLANK_RESNAME).sum()) // len(BACKBONE_ATOMS), 5)
+        self.assertLess(len(array), before, "side chains should have gone")
+        self.assertEqual(r.blanked_residues, 5)
+
+    def test_the_codebook_layout_survives_a_generate_span(self):
+        """`codebook_recovery` returns {} outright unless every designed
+        token has exactly N_SLOTS atoms, so a generate-mode span has to
+        produce the same 14-slot layout the CDR path does."""
+        system = make_system(
+            [("B", i, name, 0) for i, name in
+             enumerate(["TRP", "GLY", "TYR", "SER", "ALA"] * 4, start=1)],
+            [], side=CODEBOOK_SIDE)
+        array = system["atom_array"]
+        coord = np.asarray(array.coord).copy()
+        names = np.asarray(array.atom_name).astype(str)
+        for slot, atom in enumerate(BACKBONE_ATOMS):
+            coord[names == atom, 2] = 1.5 * slot
+        side_atom = ~np.isin(names, BACKBONE_ATOMS)
+        coord[side_atom, 1] = 5.0 + np.arange(int(side_atom.sum()))
+        array.coord = coord
+
+        r = blank_sample(system, rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, mask_full_prob=1.0,
+                         full_fold_span_min=5, full_fold_span_max=5,
+                         identity="codebook")
+        self.assertGreater(r.blanked_residues, 0)
+        tokens = system["token_array"]
+        designed = [t for t, flag in zip(tokens, r.design_mask) if flag]
+        for token in designed:
+            self.assertEqual(len(token.atom_indices), codebook.N_SLOTS)
+
+    def test_determinism_holds_in_generate_mode(self):
+        a = blank_sample(long_chain(), rng(11), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=0.5)
+        b = blank_sample(long_chain(), rng(11), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=0.5)
+        np.testing.assert_array_equal(a.design_mask, b.design_mask)
+        self.assertEqual(a.notes, b.notes)
+
+
+class TestTheSpanIsWholeResiduesAndTrulyContiguous(unittest.TestCase):
+    """Two properties `_design_span` has to hold on real, disordered data.
+
+    RESOLVED IS A PROPERTY OF THE RESIDUE. Testing `is_resolved` per atom
+    leaves a partially-resolved residue half-erased, and the codebook then
+    reads `is_design` off the residue's first atom but `design_mask` off its
+    centre atom. When those disagree `n_design_atoms != n_tokens * N_SLOTS`
+    and `codebook_recovery` returns {} -- losing the readout for the whole
+    step, not just the bad residue.
+
+    CONTIGUOUS MEANS CONTIGUOUS IN THE STRUCTURE. Dropping residues leaves
+    holes in the numbering, and a span taken from the filtered list could
+    sit either side of one: two disjoint segments presented as one loop.
+
+    Measured on 200 spans from 40 real protenix bioassemblies, the version
+    before this fix produced 22 partially-erased and 5 non-contiguous spans;
+    after it, zero of each.
+    """
+
+    def _span(self, system, seed, span_min=5, span_max=10):
+        from mol.design.blank import _design_span
+
+        array = system["atom_array"]
+        keep = np.ones(len(array), dtype=bool)
+        return _design_span(rng(seed), array, keep, span_min, span_max)
+
+    def _residues(self, system, mask):
+        array = system["atom_array"]
+        chains = np.asarray(array.chain_id).astype(str)
+        seqs = np.asarray(array.label_seq_id).astype(str)
+        return sorted({(c, int(s)) for c, s in zip(chains[mask], seqs[mask])})
+
+    def test_a_residue_with_one_unresolved_atom_is_never_designed(self):
+        for seed in range(40):
+            system = long_chain(n=40)
+            array = system["atom_array"]
+            seqs = np.asarray(array.label_seq_id).astype(str)
+            names = np.asarray(array.atom_name).astype(str)
+            resolved = np.ones(len(array), dtype=bool)
+            # One atom gone from residue 20 -- the rest of it is perfect.
+            resolved[(seqs == "20") & (names == "O")] = False
+            array.set_annotation("is_resolved", resolved)
+
+            mask, _ = self._span(system, seed)
+            if not mask.any():
+                continue
+            self.assertNotIn(("B", 20), self._residues(system, mask),
+                             "a partially-resolved residue entered the span")
+
+    def test_every_atom_of_a_designed_residue_is_in_the_mask(self):
+        """The invariant the codebook actually depends on."""
+        for seed in range(40):
+            system = long_chain(n=40)
+            array = system["atom_array"]
+            seqs = np.asarray(array.label_seq_id).astype(str)
+            names = np.asarray(array.atom_name).astype(str)
+            resolved = np.ones(len(array), dtype=bool)
+            resolved[(seqs == "15") & (names == "N")] = False
+            resolved[(seqs == "16") & (names == "CB")] = False
+            array.set_annotation("is_resolved", resolved)
+
+            mask, _ = self._span(system, seed)
+            if not mask.any():
+                continue
+            chosen = {f"{c}:{s}" for c, s in self._residues(system, mask)}
+            chains = np.asarray(array.chain_id).astype(str)
+            keys = np.array([f"{c}:{s}" for c, s in zip(chains, seqs)],
+                            dtype=object)
+            in_residue = np.isin(keys, list(chosen))
+            self.assertFalse((in_residue & ~mask).any(),
+                             "a designed residue was only partly masked")
+
+    def test_a_span_never_straddles_a_numbering_gap(self):
+        # 1..12 then 40..51: two segments, neither reachable from the other.
+        system = make_system(
+            [("B", i, "SER", 0) for i in list(range(1, 13)) + list(range(40, 52))],
+            [])
+        for seed in range(60):
+            mask, _ = self._span(system, seed, span_min=5, span_max=10)
+            if not mask.any():
+                continue
+            ids = [s for _, s in self._residues(system, mask)]
+            self.assertEqual(ids, list(range(ids[0], ids[0] + len(ids))),
+                             f"span {ids} crosses the 12->40 gap")
+
+    def test_a_gap_made_by_disorder_also_splits_the_span(self):
+        """The two rules compose: an unresolved residue IS a numbering gap
+        as far as the span is concerned."""
+        for seed in range(60):
+            system = make_system(
+                [("B", i, "SER", 0) for i in range(1, 31)], [])
+            array = system["atom_array"]
+            seqs = np.asarray(array.label_seq_id).astype(str)
+            resolved = np.ones(len(array), dtype=bool)
+            resolved[seqs == "15"] = False
+            array.set_annotation("is_resolved", resolved)
+
+            mask, _ = self._span(system, seed, span_min=5, span_max=10)
+            if not mask.any():
+                continue
+            ids = [s for _, s in self._residues(system, mask)]
+            self.assertEqual(ids, list(range(ids[0], ids[0] + len(ids))))
+            self.assertNotIn(15, ids)
+
+    def test_a_chain_with_no_long_enough_run_yields_nothing(self):
+        # Runs of 4 and 4, both below span_min=5.
+        system = make_system(
+            [("B", i, "SER", 0) for i in [1, 2, 3, 4, 20, 21, 22, 23]], [])
+        mask, note = self._span(system, 0, span_min=5, span_max=10)
+        self.assertFalse(mask.any())
+        self.assertIn("consecutive", note)
+
+
+if __name__ == "__main__":
+    unittest.main()

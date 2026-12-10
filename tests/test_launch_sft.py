@@ -122,15 +122,20 @@ class TestValidators:
                 "ema_mutable_param_keywords": ["lora_"]})
 
     def test_naming_the_projection_in_the_ema_keywords_passes(self):
+        # `design_mask_channel` is in the list because it is on by default
+        # in this fork, so EMA has to track it like any other new module.
         sft.check_design_consistency({
             "lora.enable": True, "lora.train_atom_inputs": True,
             "load_strict": False, "ema_decay": 0.999,
-            "ema_mutable_param_keywords": ["lora_", "linear_no_bias_f"]})
+            "ema_mutable_param_keywords": ["lora_", "linear_no_bias_f",
+                                           "design_mask_channel"]})
 
     def test_leaving_the_knob_off_needs_no_extra_keyword(self):
+        """No extra keyword for `train_atom_inputs`, that is -- the mask
+        channel still needs its own, since it is on by default."""
         sft.check_design_consistency({
             "lora.enable": True, "load_strict": False, "ema_decay": 0.999,
-            "ema_mutable_param_keywords": ["lora_"]})
+            "ema_mutable_param_keywords": ["lora_", "design_mask_channel"]})
 
     def test_a_loss_weight_with_no_head_is_refused_at_submit(self):
         """
@@ -146,8 +151,10 @@ class TestValidators:
                 "lora.enable": False})
 
     def test_a_zero_weight_with_no_head_is_fine(self):
+        # `load_strict` is spelled out because the mask channel is on by
+        # default, so this is still a design run even with the head off.
         sft.check_design_consistency({
-            "loss.weight.design_sequence": 0,
+            "loss.weight.design_sequence": 0, "load_strict": False,
             "design_sequence_head.enable": False, "lora.enable": False})
 
     def test_design_run_with_prot_msa_is_refused(self):
@@ -168,10 +175,14 @@ class TestValidators:
             assert spec.flags[key] is False, key
 
     def test_design_run_with_covering_ema_passes(self):
+        # "Covering" now includes `design_mask_channel`: it is on by default,
+        # so it is a trainable module in this run whether or not the spec
+        # mentions it, and an EMA copy left at init is invisible in the curve.
         sft.check_design_consistency({
             "design_sequence_head.enable": True, "lora.enable": True,
             "load_strict": False, "ema_decay": 0.999,
-            "ema_mutable_param_keywords": ["lora_", "design_sequence_head"]})
+            "ema_mutable_param_keywords": ["lora_", "design_sequence_head",
+                                           "design_mask_channel"]})
 
     def test_ema_off_needs_no_keywords(self):
         sft.check_design_consistency({
@@ -179,7 +190,23 @@ class TestValidators:
             "ema_decay": -1.0, "ema_mutable_param_keywords": []})
 
     def test_a_run_with_no_design_modules_is_left_alone(self):
-        sft.check_design_consistency({"load_strict": True})
+        # "No design modules" has to be said now rather than implied by
+        # omission: `design_mask_channel` is on by default in this fork, so
+        # an empty flag set is a run WITH a design module.
+        sft.check_design_consistency({"load_strict": True,
+                                      "design_mask_channel.enable": False})
+
+    def test_the_mask_channel_default_is_what_the_check_assumes(self):
+        """The preflight reads flags, the worker reads the merged config. If
+        those two disagree about a default, the preflight passes a run the
+        worker then refuses -- after the cluster is up."""
+        from mol.config import configs as base_configs
+
+        assert base_configs["design_mask_channel"]["enable"] is True
+        # So an empty flag set is a design run, and strict loading is wrong
+        # for it even though nothing in the flags says "design".
+        with pytest.raises(LaunchConfigError, match="load_strict"):
+            sft.check_design_consistency({"load_strict": True})
 
     def test_colon_in_base_dir_is_refused(self):
         # fsspec reads the text before a colon as a URI protocol.
