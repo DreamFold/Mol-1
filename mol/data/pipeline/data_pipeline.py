@@ -272,6 +272,7 @@ class DataPipeline(object):
         task_token_mask: Optional[np.ndarray] = None,
         centre_token_mask: Optional[np.ndarray] = None,
         spatial_only: bool = False,
+        cropper_cls: type = CropData,
         seed: Optional[int] = None,
     ) -> tuple[str, TokenArray, AtomArray, dict[str, Any], dict[str, Any]]:
         """
@@ -325,7 +326,10 @@ class DataPipeline(object):
             one_sample=one_sample, bioassembly_dict=bioassembly_dict
         )
 
-        crop = CropData(
+        # `cropper_cls`, not `CropData`: a design task plugs in its own
+        # subclass (see `mol.design.cropper`). The default IS CropData, so
+        # a plain folding run is untouched by any of it.
+        crop = cropper_cls(
             crop_size=crop_size,
             ref_chain_indices=ref_chain_indices,
             token_array=bioassembly_dict["token_array"],

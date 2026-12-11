@@ -22,11 +22,17 @@ the sample even consists of:
    The loop never changes length -- an unmasked CDR residue keeps its name,
    side chain and coordinates and becomes context.
 5. **Hand the cropper two masks.** ``keep_mask`` is everything the crop must
-   keep whatever the budget (the whole Fv, not just the blanked loops);
-   ``centre_mask`` is what it should centre ON (the CDRs). They are separate
-   because the Fv's own centre of mass sits between the two domains rather
+   keep whatever the budget; ``centre_mask`` is what it should centre ON.
+   They are separate because a region's own centre of mass need not sit at
+   the part being designed -- the Fv's sits between its two domains rather
    than at the paratope. Without this the cropper discarded 61% of the
    residues just erased, and the sequence loss trained on nothing.
+
+   WHAT goes in them is chosen by the TASK, not by the data. Under
+   ``abselector`` it is the Fv and its CDRs; under ``generate`` it is the
+   designed span plus ``SPAN_CONTEXT_MARGIN`` residues of its own chain
+   either side, centred on the span itself. Reading the data instead was
+   worth 14 A of designed-RMSD -- see ``SPAN_CONTEXT_MARGIN``.
 
 TWO TASK MODES
 --------------
@@ -35,19 +41,32 @@ TWO TASK MODES
 ``abselector`` (the default, and the behaviour everything above describes)
 designs CDR loops and nothing else. A ``full_fold`` sample erases nothing.
 
-``generate`` keeps all of that and adds one thing: a ``full_fold`` sample
-may ALSO design a random contiguous span on one protein chain, chosen with
-probability ``full_fold_design_rate`` and sized in
-``[full_fold_span_min, full_fold_span_max]``. The span is erased by exactly
-the code path a CDR window is, so the codebook, the reference-conformer
-replacement and the crop masks all behave identically -- there is no second
-blanking route to keep in step.
+``generate`` replaces the CDR tasks instead of joining them. It **pins
+``full_fold`` to 1.0** and ignores ``loop_fold`` and ``loop_design``
+(`BaseSingleDataset.design_schedule`), because both of those name a CDR
+window and the generate path has none: every sample is a ``full_fold``
+sample, and each designs a random contiguous span on one protein chain with
+probability ``full_fold_design_rate``, sized in ``[full_fold_span_min,
+full_fold_span_max]``. The span is erased by exactly the code path a CDR
+window is, so the codebook, the reference-conformer replacement and the
+crop masks all behave identically -- there is no second blanking route to
+keep in step.
+
+The pin exists because the alternative was silent. The shipped antibody
+recipe sets ``full_fold=0.0``, so adding ``task_mode=generate`` to it
+turned nothing on at all while reading as though it had: the span path is
+reached only from ``full_fold``, and that mode was never drawn. Three
+knobs ignored loudly beat one combination that quietly does nothing.
+
+So ``full_fold_design_rate`` -- not ``full_fold`` -- is what splits design
+from plain folding under ``generate``.
 
 Two deliberate choices. The span is **contiguous**, not scattered, because a
 scattered mask is a different task (side-chain packing) and because an
-inserted CDR loop is contiguous. And the rate is **below 1.0**, because at
-1.0 nothing in the schedule would be plain folding any more and the
-prior-erosion guard that ``full_fold`` exists to provide would be gone.
+inserted CDR loop is contiguous. And ``full_fold_design_rate`` is **below
+1.0**, because at 1.0 no sample is plain folding any more and the
+prior-erosion guard is gone. Under ``generate`` that rate is the only thing
+providing it, which is why it is a probability and not a mode share.
 Marking a span without erasing it is NOT an option here: ``restype_clone``
 grades against the visible identity, and the codebook's 14-slot layout
 assumes every design token was rebuilt, so one marked-but-intact token
@@ -135,7 +154,12 @@ IGNORE_INDEX = -100
 #:     supervision at all: `pharma_targets` and anything else without a CDR
 #:     table takes the no-instance path below, which under ``abselector``
 #:     can only ever fold.
-TASK_MODES: tuple[str, ...] = ("abselector", "generate")
+# Re-exported: `TASK_MODES`, `SPAN_CONTEXT_MARGIN` and the span machinery
+# moved to `mol.design.task`, which is where a mode's behaviour lives now.
+# Importers that predate the split keep working.
+from mol.design.task import (SPAN_CONTEXT_MARGIN, TASK_MODES,  # noqa: E402,F401
+                             INTERFACE_CUTOFF, task_for)
+
 
 
 @dataclass
@@ -153,14 +177,16 @@ class BlankResult:
     # changes; only the first varies.
     blanked_of_window: tuple[int, int] = (0, 0)
     dropped_chains: tuple[str, ...] = ()
-    #: [n_token] bool -- everything the crop must keep whatever the budget:
-    #: the whole variable region, not merely the blanked loops. Banking the
-    #: Fv is what stops a loop being evicted AND leaves the rest of the
-    #: budget for the antigen.
+    #: [n_token] bool -- everything the crop must keep whatever the budget.
+    #: `abselector`: the whole variable region, not merely the blanked
+    #: loops, which stops a loop being evicted AND leaves the rest of the
+    #: budget for the antigen. `generate`: the span plus
+    #: `SPAN_CONTEXT_MARGIN` residues of its own chain either side.
     keep_mask: Optional[np.ndarray] = None
-    #: [n_token] bool -- the tokens the crop should centre ON: the CDRs of
-    #: the chosen instance. Separate from `keep_mask` because the Fv's own
-    #: centre of mass sits between the two domains rather than at the loops.
+    #: [n_token] bool -- the tokens the crop should centre ON.
+    #: `abselector`: the CDRs of the chosen instance, separate from
+    #: `keep_mask` because the Fv's own centre of mass sits between the two
+    #: domains rather than at the loops. `generate`: the design mask.
     centre_mask: Optional[np.ndarray] = None
     #: residues removed as constant domain, for the log.
     trimmed_residues: int = 0
@@ -324,129 +350,6 @@ def _unk_reference() -> dict:
     return _UNK_REFERENCE
 
 
-def _design_span(
-    rng: Any,
-    atom_array,
-    eligible: np.ndarray,
-    span_min: int,
-    span_max: int,
-) -> tuple[np.ndarray, str]:
-    """A contiguous run of residues on ONE protein chain, as an atom mask.
-
-    The generate-mode counterpart of :func:`dfutils.sampling.contiguous_window`,
-    which cannot serve here: that one walks CDR *groups*, and a structure on
-    this path has none.
-
-    CONTIGUOUS, AND WITHIN ONE CHAIN
-    --------------------------------
-    Every design task anyone actually runs -- a CDR, a binder, a scaffolded
-    motif -- is a contiguous stretch of one chain. Scattered positions would
-    train a conditional that is never queried at inference, and a span that
-    crossed a chain boundary would ask the model to invent a covalent link
-    that does not exist.
-
-    WHY PROTEIN AND RESOLVED ONLY
-    -----------------------------
-    A designed residue becomes ``UNK`` and is graded against an amino acid,
-    so a nucleic or ligand chain cannot carry one. A residue is excluded
-    unless EVERY one of its atoms is resolved: an unresolved atom has no
-    coordinate to erase and no target to score, and under the codebook a
-    residue that is only partly real cannot be padded to 14 slots at all.
-
-    "Contiguous" means contiguous in ``label_seq_id``, not merely in the
-    filtered residue list -- see the run-splitting below.
-
-    Returns ``(mask, note)``; the mask is all-False when no chain has a long
-    enough run, which is a legitimate outcome for a short or badly
-    disordered peptide rather than a reason to force a shorter span.
-    """
-    categories = atom_array.get_annotation_categories()
-    pool = np.asarray(eligible, dtype=bool).copy()
-    if "mol_type" in categories:
-        pool &= np.asarray(atom_array.mol_type).astype(str) == "protein"
-
-    chains = np.asarray(atom_array.chain_id).astype(str)
-    seq_ids = as_int(atom_array.label_seq_id)
-    # `as_int` yields -1 for a blank `label_seq_id` -- waters, ligands and
-    # assembly-generated atoms. Without this every one of them would key to
-    # "<chain>:-1" and collapse into a single enormous pseudo-residue.
-    pool &= seq_ids >= 0
-    # Residue identity keyed the same way the CDR path keys it, so the two
-    # agree on what "a residue" is.
-    keys = np.array([f"{c}:{s_}" for c, s_ in zip(chains, seq_ids)], dtype=object)
-
-    # RESOLVED IS A PROPERTY OF THE RESIDUE, NOT OF THE ATOM.
-    # Testing `is_resolved` per atom would leave a partially-resolved residue
-    # partly erased: `build_gather` reads `is_design` off the residue's FIRST
-    # atom while `design_mask` is read off its CENTRE atom, so when the two
-    # disagree `n_design_atoms != n_tokens * N_SLOTS` and `codebook_recovery`
-    # returns {} -- dropping the readout for the whole step rather than for
-    # the one bad residue. Measured at 8.7% of spans on `design_demo`, and a
-    # general-PDB corpus carries far more disorder than that.
-    if "is_resolved" in categories:
-        resolved = np.asarray(atom_array.is_resolved).astype(bool)
-        broken = set(keys[~resolved].tolist())
-        if broken:
-            pool &= ~np.isin(keys, list(broken))
-    if not pool.any():
-        return np.zeros(len(pool), dtype=bool), "no designable protein residue"
-
-    # Ordered unique residues per chain, carrying their seq_id so the runs
-    # below can be cut on a real numbering gap.
-    by_chain: dict[str, list[tuple[str, int]]] = {}
-    seen: set[str] = set()
-    for chain, key, seq_id in zip(chains[pool], keys[pool], seq_ids[pool]):
-        if key in seen:
-            continue
-        seen.add(key)
-        by_chain.setdefault(str(chain), []).append((key, int(seq_id)))
-
-    # CONTIGUOUS MEANS CONTIGUOUS IN THE STRUCTURE.
-    # Dropping unresolved residues above leaves holes, and a span taken from
-    # the filtered LIST could sit either side of one -- two disjoint segments
-    # presented as one loop. Cutting each chain into maximal runs of
-    # consecutive `seq_id` first makes the span contiguous by construction.
-    segments: list[tuple[str, list[str]]] = []
-    for chain, residues in by_chain.items():
-        run: list[str] = []
-        previous: Optional[int] = None
-        for key, seq_id in residues:
-            if previous is not None and seq_id != previous + 1:
-                if len(run) >= span_min:
-                    segments.append((chain, run))
-                run = []
-            run.append(key)
-            previous = seq_id
-        if len(run) >= span_min:
-            segments.append((chain, run))
-
-    candidates = segments
-    if not candidates:
-        return (np.zeros(len(pool), dtype=bool),
-                f"no chain has {span_min} consecutive designable residues")
-
-    # Weighted by residue count, so a span is near-uniform over POSITIONS
-    # rather than over chains -- otherwise a 10-residue peptide beside a
-    # 300-residue domain would be designed half the time.
-    weights = np.array([len(r) for _, r in candidates], dtype=float)
-    cumulative = np.cumsum(weights)
-    pick = int(np.searchsorted(cumulative, rng.random() * cumulative[-1]))
-    chain, residues = candidates[min(pick, len(candidates) - 1)]
-
-    # `.random()` and not `.integers()`: the schedule's RNG is duck-typed on
-    # the three methods `dfutils.sampling` already uses, and `_design_span`
-    # must not be the one that widens that contract.
-    high = min(int(span_max), len(residues))
-    length = span_min + int(rng.random() * (high - span_min + 1))
-    length = max(span_min, min(length, high))
-    start = int(rng.random() * (len(residues) - length + 1))
-    start = min(start, len(residues) - length)
-    chosen = set(residues[start:start + length])
-
-    mask = pool & np.isin(keys, list(chosen))
-    return mask, f"designing {length} residues of chain {chain}"
-
-
 def blank_sample(
     bioassembly: dict,
     rng: Any,
@@ -470,6 +373,7 @@ def blank_sample(
     full_fold_design_rate: float = 0.3,
     full_fold_span_min: int = 5,
     full_fold_span_max: int = 30,
+    interface_bias: float = 0.0,
 ) -> BlankResult:
     """Pick a task, erase the chosen CDR loops, and report what was erased.
 
@@ -512,14 +416,21 @@ def blank_sample(
         raise ValueError(
             f"design.task_mode must be one of {list(TASK_MODES)}, "
             f"got {task_mode!r}")
-    generate = task_mode == "generate"
+    # One object answers every "what does this mode do" question below --
+    # see `mol.design.task`. Built from this call's own arguments so the
+    # public signature is unchanged.
+    task = task_for({"task_mode": task_mode,
+                     "full_fold_design_rate": full_fold_design_rate,
+                     "full_fold_span_min": full_fold_span_min,
+                     "full_fold_span_max": full_fold_span_max,
+                     "interface_bias": interface_bias})
 
     atom_array = bioassembly["atom_array"]
     token_array = bioassembly["token_array"]
     instances = bioassembly.get(INSTANCES_KEY) or []
     n_atoms = len(atom_array)
 
-    if not instances and not generate:
+    if not instances and not task.designs_without_antibody:
         # Not an antibody, or it was never annotated. Folding, untouched.
         # Consumes NO randomness, which is what keeps `abselector` replayable
         # against every run that predates `task_mode`.
@@ -664,19 +575,9 @@ def blank_sample(
     # iterations and RFantibody reveals 0-100% of hotspots for the same
     # reason: one checkpoint has to serve "design here", "design elsewhere"
     # and "just fold".
-    region = np.zeros(n_atoms, dtype=bool)
-    if mode == "loop_design" and window:
-        region = in_antibody & np.isin(groups, list(window))
-    elif generate and mode == "full_fold":
-        # The draw happens BEFORE the span so that the rate is honoured even
-        # when no chain is long enough -- otherwise a dataset of short
-        # peptides would quietly consume a different number of draws per
-        # sample and the stream would depend on the data.
-        if rng.random() < full_fold_design_rate:
-            region, note = _design_span(rng, atom_array, keep,
-                                        int(full_fold_span_min),
-                                        int(full_fold_span_max))
-            result.notes.append(note)
+    region, notes = task.region(rng, atom_array, keep, mode, window,
+                                in_antibody, groups)
+    result.notes.extend(notes)
 
     # --- erase ---------------------------------------------------------------
     original = _restype_of(atom_array.get_annotation("cano_seq_resname"))
@@ -887,22 +788,32 @@ def blank_sample(
         result.epitope_mask = epitope if epitope.any() else None
 
     # What the cropper needs, in the surviving token index space.
+    #
+    # `abselector`:
     #   keep   -- the whole (already Fv-trimmed) antibody. Banking it is what
     #             stops a loop being evicted by the budget, and it leaves the
     #             remainder for the antigen.
     #   centre -- every CDR of the instance, not just the designed window, so
     #             the crop grows outward from the paratope and the antigen it
     #             admits is the part facing the loops.
-    # Both left None without an instance. There is no Fv to bank and no
-    # paratope to centre on, so `design_mask` alone is the task mask -- which
-    # is exactly what `crop_mode="loops"` already passes, and the cropper
-    # already guards `keep_mask is not None` (dataset.py).
-    if has_antibody:
-        antibody_chains = list(instances[chosen]["antibody"])
-        in_ab = np.isin(chains[centres], antibody_chains)
-        result.keep_mask = in_ab
-        centre = in_ab & (np.asarray(groups)[centres] > 0)
-        result.centre_mask = centre if centre.any() else None
+    # `generate`:
+    #   keep   -- the span and SPAN_CONTEXT_MARGIN residues either side.
+    #   centre -- the span itself.
+    #
+    # Both left None when NOTHING WAS DESIGNED -- a plain-folding sample,
+    # or an abselector sample on a structure with no antibody instance.
+    # There is then nothing to protect and nowhere to centre, and the crop
+    # should behave exactly as it would in a fold-only run; `design_mask`
+    # alone is the task mask, which is what `crop_mode="loops"` already
+    # passes, and the cropper guards `keep_mask is not None` (dataset.py).
+    #
+    # Gated on the TASK and not only on the data. Under `generate` the
+    # designed span is the task, and banking the Fv while centring on the
+    # CDRs built the crop around a region the sample is not designing --
+    # see `SPAN_CONTEXT_MARGIN` for what that cost.
+    result.keep_mask, result.centre_mask = task.crop_masks(
+        design, chains, centres, atom_array, has_antibody, instances,
+        chosen, groups)
 
     result.design_mask = design
     result.restype_clone = clone
@@ -958,6 +869,7 @@ def blank_for_sample(
             design_configs.get("full_fold_design_rate", 0.3)),
         full_fold_span_min=int(design_configs.get("full_fold_span_min", 5)),
         full_fold_span_max=int(design_configs.get("full_fold_span_max", 30)),
+        interface_bias=float(design_configs.get("interface_bias", 0.0)),
         codebook_reference=str(
             design_configs.get("codebook_reference", "zero") or "zero"),
         crop_to_fv=bool(design_configs.get("crop_to_fv", False)),

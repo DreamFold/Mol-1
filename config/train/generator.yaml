@@ -1,22 +1,10 @@
-# Base spec for Stage-1 antibody CDR-design SFT.
 name: mol1-sft
-num_workers: 1          # 0 = in-process, no Ray; N = N Ray Train workers
+num_workers: 1          # 0 for Local GPU; N = N Ray Train workers
 gpus_per_worker: 1
 
 job:
-  working_dir: .                      # uploaded to the cluster; see excludes
-  # null, not 1: the driver only calls TorchTrainer.fit and does no compute,
-  # and a head node that publishes no CPU resource -- an Anyscale workspace
-  # head does not -- leaves any CPU request PENDING for ever.
+  working_dir: .                      # uploaded to the cluster
   entrypoint_num_cpus: null
-  # The prepared bioassembly pickles in design_train were written on the head
-  # with biotite 1.7.1, whose BondList pickles carry a `_from_state`
-  # reconstructor. Worker nodes run the image's 1.6.0, which has no such
-  # attribute, so every sample fails to unpickle -- 10 retries deep, where
-  # dataset.py:426 swallows the cause and raises UnboundLocalError instead.
-  # Pinning the readers to the version that wrote the data is the cheap fix;
-  # the alternative is rebuilding the data with the 1.6.0 that
-  # /home/ray/requirements.txt actually pins.
   pip:
     - biotite==1.7.1
   image_uri: null                     # Anyscale only; null = cluster default
@@ -24,20 +12,21 @@ job:
 
 env:
   MOL_ROOT_DIR: /mnt/shared_storage/.cache/mol1
-  # Compile caches on shared storage: every rank reuses one warm cache instead
-  # of each container rebuilding the same kernels on every restart.
   TRITON_CACHE_DIR: /mnt/shared_storage/.cache/triton
   TORCHINDUCTOR_CACHE_DIR: /mnt/shared_storage/.cache/torchinductor
   CUEQ_TRITON_CACHE_DIR: /mnt/shared_storage/.cache/cueq
   TORCH_EXTENSIONS_DIR: /mnt/shared_storage/.cache/torch_extensions
   HF_HOME: /mnt/shared_storage/.cache/hf
   TOKENIZERS_PARALLELISM: "false"
-  # Anyscale's workspace hook (RAY_RUNTIME_ENV_HOOK) injects
-  # /mnt/cluster_storage/.anyscale/requirements.txt as `pip` list into every
-  # actor created from a workspace. This is to skip it.
+  RAY_TRAIN_WORKER_GROUP_START_TIMEOUT_S: "900"
+  # Skip anyscale's workspace hook (RAY_RUNTIME_ENV_HOOK)
   ANYSCALE_SKIP_PYTHON_DEPENDENCY_TRACKING: "1"
 
 flags:
+  diffusion_batch_size: 16
+  model.N_cycle: 4
+  train_crop_size: 256
+
   # -- identity and bookkeeping
   project: mol1-sft
   # run_name is NOT set here: submit_sft.py composes it as <xid>_<name>.
@@ -52,19 +41,6 @@ flags:
   checkpoint_interval: 200
   warmup_steps: 50
 
-  # UNK already means unresolved, unparseable and ligand-atom, so without
-  # this the model cannot tell "invent something here" from any of them.
-  design_mask_channel.enable: true
-
-  # -- what makes this a design run
-  design_sequence_head.enable: false
-  loss.weight.design_sequence: 0.0
-  lora.enable: true
-  lora.rank: 16
-  lora.targets: attention
-  lora.lr: 3.0e-4
-
-  data.msa.enable_rna_msa: false
   # -- MSAs and templates OFF, for two independent reasons.
   #    TODO Rajesh Ilango: implement the masking fix and re-enable MSAs and templates.
   #
@@ -77,6 +53,7 @@ flags:
   # 2. enable_rna_msa eagerly loads $MOL_ROOT_DIR/rna_msa/
   #    rna_sequence_to_pdb_chains.json at construction, which this cache
   #    does not have -- and an antibody has no RNA to align anyway.
+  data.msa.enable_rna_msa: false
   data.msa.enable_prot_msa: false
   data.template.enable_prot_template: false
   # The Fv trim, on with the table it needs. check_config refuses one
@@ -93,7 +70,7 @@ flags:
   load_params_only: true
 
   # -- EMA must cover the new modules or they are evaluated at their init
-  ema_decay: 0.999
+  # ema_decay: 0.999
   ema_mutable_param_keywords:
     - lora_
     - design_sequence_head

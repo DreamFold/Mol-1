@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -24,7 +26,7 @@ if str(REPO) not in sys.path:
 from dfutils.launch import LaunchConfigError  # noqa: E402
 from mol.launch import sft  # noqa: E402
 
-SPEC = REPO / "config" / "train" / "sft.yaml"
+SPEC = REPO / "config" / "train" / "generator.yaml"
 
 
 def _args(**kwargs) -> argparse.Namespace:
@@ -47,9 +49,13 @@ class TestShippedSpec:
         sft.check_flag_names(spec.flags)
 
     def test_it_validates_and_renders(self):
+        # By key, not by position: argv order follows the order the flags
+        # happen to be declared in the YAML, so asserting `argv[:2]` made
+        # adding a flag at the top of the block a test failure.
         spec, argv = sft.build_spec(_args())
-        assert argv[:2] == ["--project", "mol1-sft"]
         assert len(argv) % 2 == 0
+        pairs = dict(zip(argv[::2], argv[1::2]))
+        assert pairs["--project"] == "mol1-sft"
 
     def test_ema_keywords_reach_argv_comma_joined(self):
         """THE bug. Space separation truncates the list to its first word in
@@ -729,3 +735,337 @@ class TestTrainerReadsTheCommand:
         # `if command:` rather than an unconditional assignment, so a
         # hand-started run is distinguishable from a launcher that forgot.
         assert "if command:" in self._source()
+
+
+# --------------------------------------------------------------------------
+# the biotite pin
+# --------------------------------------------------------------------------
+
+def _dry_run(monkeypatch, capsys, argv: list[str]) -> dict:
+    """Drive the REAL parser end to end and return the printed spec record.
+
+    `mint_id` is stubbed because it bumps an fcntl-locked counter on shared
+    storage: a test has no business burning run ids, and the xid is not what
+    any of this is about.
+    """
+    module = _load_submit()
+    monkeypatch.setattr(module, "mint_id", lambda given: given or "00000001")
+    assert module.main([*argv, "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    return json.loads(out[:out.index("\nresume_from:")])["spec"]
+
+
+class TestThePipOverride:
+    """`job.pip` is the only part of the spec that `--set` cannot reach:
+    `--set` writes `flags`, and the pip list lives one level up beside
+    `image_uri`. Before these flags the only way to change it was to edit
+    the shipped YAML, which every other run then inherited.
+    """
+
+    # An unmeasured corpus, so `check_biotite_pin` has no opinion and these
+    # stay tests of the override alone. On the shipped `design_train` spec
+    # every one of them would be refused -- correctly, which is what
+    # TestTheBiotitePinMatchesTheData is for.
+    BASE = ["--target", "ray", "--name", "pin",
+            "--set", "data.train_sets=weightedPDB_before210930_v20260101"]
+
+    def test_the_yaml_pin_is_what_a_bare_run_installs(self, monkeypatch, capsys):
+        record = _dry_run(monkeypatch, capsys,
+                          ["--target", "ray", "--name", "pin"])
+        assert record["job"]["pip"] == ["biotite==1.7.1"]
+
+    def test_pip_replaces_the_list_rather_than_appending(self, monkeypatch, capsys):
+        # Replace, not append, and deliberately so: appending would leave
+        # `biotite==1.7.1 biotite==1.6.0` in one list, where which version
+        # survives is pip's resolution order and not the operator's choice.
+        record = _dry_run(monkeypatch, capsys,
+                          [*self.BASE, "--pip", "biotite==1.6.0"])
+        assert record["job"]["pip"] == ["biotite==1.6.0"]
+
+    def test_pip_is_repeatable(self, monkeypatch, capsys):
+        record = _dry_run(monkeypatch, capsys,
+                          [*self.BASE, "--pip", "biotite==1.6.0",
+                           "--pip", "scipy==1.14.0"])
+        assert record["job"]["pip"] == ["biotite==1.6.0", "scipy==1.14.0"]
+
+    def test_no_pip_empties_it(self, monkeypatch, capsys):
+        record = _dry_run(monkeypatch, capsys, [*self.BASE, "--no-pip"])
+        assert record["job"]["pip"] == []
+
+    def test_an_empty_list_is_not_the_same_as_no_flag(self):
+        # The distinction the `getattr(args, "pip", None) is not None` test
+        # in build_spec rests on. If `[]` were treated as "unset", --no-pip
+        # would silently do nothing and the run would still install 1.7.1.
+        cleared, _ = sft.build_spec(_args(pip=[]))
+        untouched, _ = sft.build_spec(_args())
+        assert cleared.job["pip"] == []
+        assert untouched.job["pip"] == ["biotite==1.7.1"]
+
+    def test_the_two_flags_are_mutually_exclusive(self):
+        module = _load_submit()
+        with pytest.raises(SystemExit):
+            module.main(["--target", "ray", "--name", "pin",
+                         "--pip", "biotite==1.6.0", "--no-pip", "--dry-run"])
+
+    def test_the_resolved_list_reaches_both_submit_paths(self):
+        # Ray reads `runtime_env["pip"]`, Anyscale reads `requirements=`.
+        # The override would be cosmetic if it stopped at the dry-run print.
+        module = _load_submit()
+        spec, _ = sft.build_spec(_args(pip=["biotite==1.6.0"]))
+        ray = module.ray_spec(_args(), spec, "00000001_pin")
+        assert ray.runtime_env["pip"] == ["biotite==1.6.0"]
+        empty, _ = sft.build_spec(_args(pip=[]))
+        assert "pip" not in module.ray_spec(_args(), empty, "x").runtime_env
+
+    def test_the_worker_entrypoint_has_no_pip_flag(self):
+        # It lives on submit_sft.py's own parser, not in add_common_args.
+        # By the time `python -m mol.launch.sft` runs on a worker the
+        # packages are installed; a --pip there would be a lie.
+        parser = argparse.ArgumentParser()
+        sft.add_common_args(parser)
+        assert not hasattr(parser.parse_args([]), "pip")
+
+
+class TestTheBiotitePinMatchesTheData:
+    """A biotite BondList does not survive a version change in either
+    direction, and the symptom names neither biotite nor pickle: ten silent
+    retries, then `UnboundLocalError: cannot access local variable 'data'`.
+    Run 423 spent 37 minutes and 6,738 tracebacks reaching step 0 on it.
+    """
+
+    PIN_17 = {"pip": ["biotite==1.7.1"]}
+    PIN_16 = {"pip": ["biotite==1.6.0"]}
+
+    def test_the_shipped_spec_matches_the_corpus_it_ships_with(self):
+        # Guards the table against YAML drift in either file: generator.yaml
+        # trains on design_train, and its pin must be design_train's version.
+        spec, _ = sft.build_spec(_args())
+        sft.check_biotite_pin(spec.flags, spec.job)
+        assert spec.flags["data.train_sets"] == ["design_train"]
+        assert sft.PICKLE_BIOTITE["design_train"] == "1.7.1"
+
+    def test_protenix_under_the_design_pin_is_refused(self):
+        with pytest.raises(LaunchConfigError) as excinfo:
+            sft.check_biotite_pin({"data.train_sets": ["protenix"]}, self.PIN_17)
+        message = str(excinfo.value)
+        assert "1.6.0" in message and "--no-pip" in message
+
+    def test_protenix_with_no_pin_is_accepted(self):
+        # No pin means the image's own biotite, which is 1.6.0 -- the one
+        # the protenix pickles were written with.
+        sft.check_biotite_pin({"data.train_sets": ["protenix"]}, {})
+        sft.check_biotite_pin({"data.train_sets": ["protenix"]}, {"pip": []})
+
+    def test_an_explicit_matching_pin_is_accepted(self):
+        sft.check_biotite_pin({"data.train_sets": ["protenix"]}, self.PIN_16)
+
+    def test_the_eval_set_is_checked_too(self):
+        # test_sets load the same pickles through the same reader. Checking
+        # only train would pass a run that dies at the first eval instead.
+        with pytest.raises(LaunchConfigError):
+            sft.check_biotite_pin(
+                {"data.test_sets": ["protenix_recentPDB"]}, self.PIN_17)
+
+    def test_two_corpora_that_disagree_are_refused_as_unfixable(self):
+        # Named separately from the pin mismatch because no flag fixes it:
+        # the message has to say "re-prepare or split", not "pass --pip".
+        with pytest.raises(LaunchConfigError) as excinfo:
+            sft.check_biotite_pin({"data.train_sets": ["protenix"],
+                                   "data.test_sets": ["design_eval"]},
+                                  self.PIN_16)
+        message = str(excinfo.value)
+        assert "different biotite versions" in message
+        assert "--pip" not in message and "--no-pip" not in message
+
+    def test_an_unmeasured_dataset_gets_no_opinion(self):
+        # The three stock MOL_ROOT-rooted corpora have no data on this
+        # cluster, so nothing was measured. Guessing would be worse than
+        # silence -- a wrong refusal blocks a run that would have worked.
+        sft.check_biotite_pin(
+            {"data.train_sets": ["weightedPDB_before210930_v20260101"]},
+            self.PIN_17)
+        assert "weightedPDB_before210930_v20260101" not in sft.PICKLE_BIOTITE
+
+    def test_a_bare_string_counts_as_one_dataset(self):
+        # `--set data.train_sets=protenix` coerces to a str, not a list,
+        # and is only wrapped later by flag_argv.
+        with pytest.raises(LaunchConfigError):
+            sft.check_biotite_pin({"data.train_sets": "protenix"}, self.PIN_17)
+
+    def test_every_mapped_dataset_is_a_real_one(self):
+        """A typo here is silent: `check_biotite_pin` looks the name up and
+        a miss means "unmeasured, no opinion", so a misspelt corpus loses
+        its guard rather than failing.
+
+        Asserted as an exact set rather than a subset so the one legitimate
+        exception has to be spelled out. `design_demo` is a prepared local
+        DIRECTORY the notebook reads by path -- it has no declaration to
+        match, but `check_pickles_readable` still needs its version.
+        """
+        from mol.config.data import data_configs
+
+        undeclared = set(sft.PICKLE_BIOTITE) - set(data_configs)
+        assert undeclared == {"design_demo"}
+
+
+# --------------------------------------------------------------------------
+# --retry-oom
+# --------------------------------------------------------------------------
+
+class TestTheOOMPolicyReachesTheWorker:
+    """The failure policy is installed inside `run()`, which executes on the
+    WORKER. `--target`, `--address` and `--name` never travel; a flag that
+    changes worker behaviour has to be put in the entrypoint explicitly or
+    it silently does nothing on the cluster.
+    """
+
+    def test_it_is_off_by_default(self):
+        entry = _load_submit().entrypoint(_args(), "00000001_demo")
+        assert "--retry-oom" not in entry
+
+    def test_asking_for_it_puts_it_in_the_entrypoint(self):
+        entry = _load_submit().entrypoint(_args(retry_oom=True),
+                                          "00000001_demo")
+        assert "--retry-oom" in entry
+
+    def test_the_worker_parser_accepts_it(self):
+        # The entrypoint is `python -m mol.launch.sft`, so a flag the
+        # submitter emits and that parser rejects is a job that dies at
+        # argument parsing after the cluster is up.
+        module = _load_submit()
+        entry = module.entrypoint(_args(retry_oom=True), "00000001_demo")
+        argv = shlex.split(entry)[3:]          # drop `python -m mol.launch.sft`
+        parser = argparse.ArgumentParser()
+        sft.add_common_args(parser)
+        parser.add_argument("--storage-path", default=None)
+        parser.add_argument("--max-failures", type=int, default=0)
+        parser.add_argument("--retry-oom", action="store_true")
+        assert parser.parse_args(argv).retry_oom is True
+
+    def test_both_parsers_have_the_flag(self):
+        # Worded as one check because the two must not drift: the submitter
+        # emitting a flag the worker lacks is the failure above.
+        assert "--retry-oom" in (REPO / "scripts" / "submit_sft.py").read_text()
+        assert "--retry-oom" in (REPO / "mol" / "launch" / "sft.py").read_text()
+
+
+class TestTheOOMPolicyIsInstalledInTime:
+    @staticmethod
+    def _run_source() -> str:
+        import inspect
+        return inspect.getsource(sft.run)
+
+    def test_it_is_installed_before_the_trainer_is_built(self):
+        # TorchTrainer resolves its failure policy at CONSTRUCTION, so a
+        # patch applied afterwards is ignored and the run retries OOMs
+        # exactly as before -- with no error to say so.
+        source = self._run_source()
+        assert source.index("install_no_retry_on_oom") < source.index(
+            "TorchTrainer(")
+
+    def test_it_is_skipped_when_nothing_would_be_retried(self):
+        # max_failures=0 already refuses every retry, so patching a vendor
+        # internal there buys nothing and only widens the blast radius.
+        assert "max_failures != 0" in self._run_source()
+
+    def test_retry_oom_opts_back_out(self):
+        assert "not retry_oom" in self._run_source()
+
+
+class TestGeneratePinsAreAnnouncedAtSubmit:
+    """The run's recorded config keeps the loop_* values it was given even
+    though `generate` pins them away, so without this warning the only
+    evidence is a worker log line nobody reads until the numbers look odd.
+    """
+
+    BASE = {"data.design.task_mode": "generate", "load_strict": False}
+
+    def test_it_names_the_shares_it_will_ignore(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            sft.check_design_consistency(
+                {**self.BASE, "data.design.loop_design": 1.0,
+                 "data.design.loop_fold": 0.3})
+        # `getMessage()`, not `r.message % r.args`: caplog's handler has
+        # already formatted `r.message`, so re-applying the args raises
+        # "not all arguments converted" for any record whose args are a
+        # tuple. It only ever worked because the one record with args
+        # passed a dict, and `"text" % {}` is silently a no-op.
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "pins" in said
+        assert "loop_design" in said and "loop_fold" in said
+
+    def test_it_is_silent_when_they_are_already_zero(self, caplog):
+        """Keyed on the SHARES and not on the word "pins": `generate` has a
+        second pin (`crop_spatial_only`) which legitimately fires here, and
+        matching the word made this test fail for the wrong reason."""
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            sft.check_design_consistency(
+                {**self.BASE, "data.design.loop_design": 0.0,
+                 "data.design.loop_fold": 0.0})
+        # `getMessage()`, not `r.message % r.args`: caplog's handler has
+        # already formatted `r.message`, so re-applying the args raises
+        # "not all arguments converted" for any record whose args are a
+        # tuple. It only ever worked because the one record with args
+        # passed a dict, and `"text" % {}` is silently a no-op.
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "loop_design" not in said and "loop_fold" not in said
+
+    def test_abselector_is_left_alone(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            sft.check_design_consistency(
+                {"data.design.task_mode": "abselector", "load_strict": False,
+                 "data.design.loop_design": 1.0})
+        assert not [r for r in caplog.records if "pins" in r.message]
+
+    def test_it_does_not_raise(self):
+        # A warning, not a refusal: the combination is now well-defined, it
+        # just is not what the flags literally say.
+        sft.check_design_consistency(
+            {**self.BASE, "data.design.loop_design": 1.0})
+
+
+class TestTheCropMixPinIsAnnouncedAtSubmit:
+    """The second generate pin, stated before the GPU-hours.
+
+    It changes what EVERY sample is cropped from -- including the
+    plain-folding share -- and the run's recorded config still reads
+    `crop_spatial_only: True`, so without this nothing tells a later reader
+    the crop mix was base Mol-1's.
+    """
+
+    # `load_strict` is here because an unrelated validator in the same
+    # function refuses a design run without it -- the design modules add
+    # state-dict keys the released checkpoint has not got. Omitting it made
+    # these tests fail on a raise rather than on the warning they are about.
+    BASE = {"data.train_sets": "protenix", "data.design.enable": "true",
+            "load_strict": "false"}
+
+    def _warnings(self, caplog, **flags):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="mol.launch.sft"):
+            sft.check_design_consistency({**self.BASE, **flags})
+        return caplog.text
+
+    def test_generate_announces_it(self, caplog):
+        text = self._warnings(caplog, **{"data.design.task_mode": "generate"})
+        assert "crop_spatial_only" in text
+
+    def test_abselector_says_nothing(self, caplog):
+        text = self._warnings(caplog, **{"data.design.task_mode": "abselector"})
+        assert "crop_spatial_only" not in text
+
+    def test_nothing_is_said_when_it_was_already_off(self, caplog):
+        text = self._warnings(caplog, **{"data.design.task_mode": "generate",
+                                         "data.design.crop_spatial_only": "false"})
+        assert "crop_spatial_only" not in text
+
+    def test_it_does_not_block_the_submit(self, caplog):
+        """A pin is not a misconfiguration: it must warn and let the job go."""
+        self._warnings(caplog, **{"data.design.task_mode": "generate"})

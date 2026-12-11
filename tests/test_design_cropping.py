@@ -17,7 +17,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from mol.utils.cropping import (get_continues_crop_index,
+from mol.design.cropper import (MIN_FRAGMENT_TOKENS, AbselectorCropper,
+                                DesignCropper, GenerateCropper, cropper_for,
+                                enforce_crop_coherence)
+from mol.utils.cropping import (CropData, get_continues_crop_index,
                                 get_spatial_crop_index,
                                 pick_token_nearest_centroid)
 
@@ -547,6 +550,522 @@ class TestCentroidPicker(unittest.TestCase):
         picks = {pick_token_nearest_centroid(centre, self.coords, self.resolved)
                  for _ in range(10)}
         self.assertEqual(len(picks), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestGeneratePinsTheSchedule:
+    """`task_mode='generate'` fixes full_fold at 1.0 and ignores the other
+    two shares.
+
+    The combination this replaces was silently inert: `loop_fold` and
+    `loop_design` both name a CDR window, the generate path designs a
+    random span instead, and the shipped antibody recipe sets
+    `full_fold=0.0` -- so `--set data.design.task_mode=generate` on top of
+    it turned nothing on while reading as though it had.
+    """
+
+    MODES = ("full_fold", "loop_fold", "loop_design")
+
+    @staticmethod
+    def _schedule(tmp_path, **design):
+        from mol.data.pipeline.dataset import BaseSingleDataset
+
+        cfg = {"enable": True, "full_fold": 0.2, "loop_fold": 0.2,
+               "loop_design": 0.6, "task_mode": "abselector"}
+        cfg.update(design)
+        ds = BaseSingleDataset.__new__(BaseSingleDataset)
+        ds.design_configs = cfg
+        ds._design_schedule = None
+        ds.name = "probe"
+        return ds.design_schedule
+
+    def _weights(self, schedule) -> dict:
+        # Drawn rather than introspected: the contract is what comes out of
+        # `draw`, not how TaskSchedule stores it.
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        counts = {m: 0 for m in self.MODES}
+        for _ in range(2000):
+            counts[schedule.draw(rng)] += 1
+        return {m: c / 2000 for m, c in counts.items()}
+
+    def test_generate_draws_full_fold_every_time(self, tmp_path):
+        got = self._weights(self._schedule(tmp_path, task_mode="generate"))
+        assert got["full_fold"] == 1.0
+        assert got["loop_fold"] == 0.0 and got["loop_design"] == 0.0
+
+    def test_it_overrides_even_an_explicit_zero_full_fold(self, tmp_path):
+        # THE bug: the antibody recipe sets exactly this, and before the pin
+        # `generate` produced no spans at all on top of it.
+        got = self._weights(self._schedule(
+            tmp_path, task_mode="generate", full_fold=0.0, loop_fold=0.0,
+            loop_design=1.0, loop_design_rate=1.0))
+        assert got["full_fold"] == 1.0
+
+    def test_abselector_still_honours_the_configured_shares(self, tmp_path):
+        got = self._weights(self._schedule(tmp_path, task_mode="abselector"))
+        for mode, want in (("full_fold", 0.2), ("loop_fold", 0.2),
+                           ("loop_design", 0.6)):
+            assert abs(got[mode] - want) < 0.05, (mode, got)
+
+    def test_an_absent_task_mode_is_abselector(self, tmp_path):
+        cfg = {"enable": True, "full_fold": 0.2, "loop_fold": 0.2,
+               "loop_design": 0.6}
+        from mol.data.pipeline.dataset import BaseSingleDataset
+
+        ds = BaseSingleDataset.__new__(BaseSingleDataset)
+        ds.design_configs = cfg
+        ds._design_schedule = None
+        ds.name = "probe"
+        assert abs(self._weights(ds.design_schedule)["loop_design"] - 0.6) < 0.05
+
+    def test_the_draw_is_still_consumed(self, tmp_path):
+        # The mode draw must keep taking one value from the stream, or every
+        # seeded decision after it shifts and `generate` stops being
+        # replayable against an `abselector` run of the same seed.
+        import numpy as np
+
+        schedule = self._schedule(tmp_path, task_mode="generate")
+        drawn = np.random.default_rng(7)
+        assert schedule.draw(drawn) == "full_fold"
+        untouched = np.random.default_rng(7)
+        # If the pin had short-circuited the draw, these two streams would
+        # still be in step and the next value would match.
+        assert drawn.random() != untouched.random()
+
+    def test_the_ignored_shares_are_warned_about(self, tmp_path, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            self._schedule(tmp_path, task_mode="generate", loop_design=1.0)
+        assert any("pins full_fold=1.0" in r.message for r in caplog.records)
+
+    def test_nothing_is_warned_when_the_shares_are_already_zero(
+            self, tmp_path, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            self._schedule(tmp_path, task_mode="generate", full_fold=1.0,
+                           loop_fold=0.0, loop_design=0.0)
+        assert not [r for r in caplog.records if "pins full_fold" in r.message]
+
+
+class TestGenerateDecidesTheCropMix:
+    """`task_mode` plugs in a cropper, and the cropper owns the pin.
+
+    `spatial_only` bars ContiguousCropping, which an antibody-antigen
+    sample wants -- a sequence-contiguous crop cannot respect an interface.
+    `GenerateCropper` pins it OFF because that is too blunt for a span: a
+    generate task mask is one contiguous run on one chain, which the
+    contiguous method honours, and `prefer_method` moves the rare sample
+    whose mask is not.
+
+    Measured on protenix before the pin: the crop method changed on 14 of
+    40 rows against base Mol-1, and 4 of 9 samples that designed NOTHING
+    stopped matching it on that alone.
+    """
+
+    @staticmethod
+    def _dataset(**design):
+        from mol.data.pipeline.dataset import BaseSingleDataset
+
+        cfg = {"enable": True, "task_mode": "abselector",
+               "crop_spatial_only": True}
+        cfg.update(design)
+        ds = BaseSingleDataset.__new__(BaseSingleDataset)
+        ds.design_configs = cfg
+        ds._design_schedule = None
+        ds._crop_mode_announced = False
+        ds.name = "probe"
+        ds.cropping_configs = {"method_weights": [0.2, 0.4, 0.4],
+                               "crop_size": 256}
+        return ds
+
+    # --- which class gets plugged in ---------------------------------------
+
+    def test_abselector_plugs_in_its_own_cropper(self):
+        assert self._dataset().cropper_cls is AbselectorCropper
+
+    def test_generate_plugs_in_its_own_cropper(self):
+        assert self._dataset(task_mode="generate").cropper_cls is GenerateCropper
+
+    def test_design_off_gets_the_vendor_cropper(self):
+        """A plain folding run must not pay for, or be changed by, any of
+        the design-side crop behaviour."""
+        assert self._dataset(enable=False).cropper_cls is CropData
+
+    def test_an_unknown_mode_is_refused_by_name(self):
+        import pytest
+        with pytest.raises(ValueError, match="no cropper"):
+            cropper_for("paratopic")
+
+    # --- what each class decides -------------------------------------------
+
+    def test_generate_pins_spatial_only_off(self):
+        assert GenerateCropper.force_spatial_only is False
+
+    def test_abselector_honours_the_config(self):
+        assert AbselectorCropper.force_spatial_only is None
+
+    # The class attribute is not the behaviour. The dataset passes its
+    # CONFIGURED value in -- which under generate is still True, because
+    # the dataset no longer has an opinion -- so what matters is what the
+    # constructed instance ends up with, and that ContiguousCropping is
+    # actually reachable again.
+
+    @staticmethod
+    def _built(cls, spatial_only):
+        from mol.data.tokenizer import TokenArray
+        return cls(crop_size=256, ref_chain_indices=[0],
+                   token_array=TokenArray([]), atom_array=None,
+                   method_weights=[0.2, 0.4, 0.4],
+                   spatial_only=spatial_only, seed=0)
+
+    def test_a_built_generate_cropper_overrides_what_it_was_handed(self):
+        assert self._built(GenerateCropper, True).spatial_only is False
+        assert self._built(GenerateCropper, False).spatial_only is False
+
+    def test_a_built_abselector_cropper_keeps_what_it_was_handed(self):
+        assert self._built(AbselectorCropper, True).spatial_only is True
+        assert self._built(AbselectorCropper, False).spatial_only is False
+
+    def test_contiguous_is_reachable_again_under_generate(self):
+        """The pin's whole purpose: with no task mask, the full base
+        Mol-1 method mix is back, so the plain-folding share of a generate
+        run draws what base Mol-1 drew."""
+        crop = self._built(GenerateCropper, True)
+        crop.task_token_mask = None
+        drawn = {crop.random_crop_method() for _ in range(200)}
+        assert "ContiguousCropping" in drawn
+
+    def test_contiguous_stays_barred_under_abselector(self):
+        crop = self._built(AbselectorCropper, True)
+        crop.task_token_mask = None
+        drawn = {crop.random_crop_method() for _ in range(200)}
+        assert "ContiguousCropping" not in drawn
+
+    def test_the_dataset_no_longer_has_an_opinion(self):
+        """The pin moved to the cropper. The dataset now just reads the
+        config, so `generate` reads back exactly what was configured."""
+        assert self._dataset(task_mode="generate").crop_spatial_only is True
+        assert self._dataset(task_mode="generate",
+                             crop_spatial_only=False).crop_spatial_only is False
+
+    def test_design_off_never_asks_for_it(self):
+        assert self._dataset(enable=False).crop_spatial_only is False
+
+
+# ---------------------------------------------------------------------------
+# Crop coherence
+# ---------------------------------------------------------------------------
+
+def two_chains(n_a=100, n_b=40, gap=1000.0):
+    """Chain 0 along x at 1 A spacing; chain 1 the same, `gap` away.
+
+    Far enough apart that chain 1 is an island by any cutoff, which is the
+    case the pass has to recognise.
+    """
+    chain_id = torch.cat([torch.zeros(n_a), torch.ones(n_b)]).long()
+    coords = np.zeros((n_a + n_b, 3), dtype=float)
+    coords[:n_a, 0] = np.arange(n_a)
+    coords[n_a:, 0] = np.arange(n_b) + gap
+    resolved = np.ones(n_a + n_b, dtype=bool)
+    return chain_id, coords, resolved
+
+
+class TestCropCoherence(unittest.TestCase):
+    """`enforce_crop_coherence` makes a crop one connected thing.
+
+    Both crop methods rank and take the best N without asking whether the
+    result hangs together. That produced islands (a chain kept with nothing
+    near it -- 6b3m, 35 A from anything else) and, more often, fragments:
+    sequence-distant loops of ONE chain that touch in space, measured at
+    42% of generate samples with gaps up to 126 residues. The second is
+    what broke `design/rmsd_context`, which fits one rigid superposition on
+    exactly those atoms.
+    """
+
+    # The island piece is deliberately LONGER than MIN_FRAGMENT_TOKENS, so
+    # that what drops it is the contact test and not the length test.
+    ISLAND = list(range(100, 120))
+
+    def test_an_island_is_dropped(self):
+        chain_id, coords, resolved = two_chains()
+        selected = torch.tensor(list(range(50)) + self.ISLAND)
+        self.assertGreaterEqual(len(self.ISLAND), MIN_FRAGMENT_TOKENS)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=70)
+        kept = set(out.tolist())
+        self.assertFalse(kept & set(range(100, 140)), "island survived")
+
+    def test_the_freed_budget_is_spent_not_lost(self):
+        chain_id, coords, resolved = two_chains()
+        selected = torch.tensor(list(range(50)) + self.ISLAND)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=70)
+        self.assertEqual(len(out), 70)
+        # ... and spent by GROWING chain 0, so the result is still one run
+        self.assertEqual(out.tolist(), list(range(70)))
+
+    def test_a_short_fragment_of_a_task_chain_is_dropped(self):
+        chain_id, coords, resolved = two_chains()
+        forced = np.zeros(140, dtype=bool)
+        forced[10:30] = True                  # the task lives on chain 0
+        stray = [55, 56]                      # 2 tokens, below MIN_FRAGMENT
+        selected = torch.tensor(list(range(50)) + stray)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=52, forced=forced)
+        self.assertLess(len(stray), MIN_FRAGMENT_TOKENS)
+        self.assertEqual(out.tolist(), list(range(52)))
+
+    def test_a_short_fragment_of_a_PARTNER_chain_is_kept(self):
+        """The whole point of an interface crop. `SpatialInterfaceCropping`
+        admits the partner's CONTACT residues, which are short runs by
+        construction -- the most valuable tokens in the crop, not debris.
+
+        Measured when the length test applied to every chain: 25 of 40
+        abselector crops lost their antigen outright, partner present in
+        15 of 40 rather than 40 of 40.
+        """
+        chain_id, coords, resolved = two_chains(gap=5.0)   # in contact
+        forced = np.zeros(140, dtype=bool)
+        forced[10:30] = True                  # the task is on chain 0 only
+        contact = [100, 101]                  # 2 tokens of the PARTNER
+        selected = torch.tensor(list(range(50)) + contact)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=52, forced=forced)
+        self.assertTrue(set(contact) <= set(out.tolist()),
+                        "the partner's contact residues were called debris")
+
+    def test_a_task_token_is_never_evicted(self):
+        """The one thing the pass must not do. A run holding a task token is
+        protected at step 1 and anchors the component at step 2."""
+        chain_id, coords, resolved = two_chains()
+        forced = np.zeros(140, dtype=bool)
+        forced[[55, 56]] = True               # a SHORT run, and the task
+        selected = torch.tensor(list(range(50)) + [55, 56])
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=52, forced=forced)
+        self.assertTrue({55, 56} <= set(out.tolist()))
+
+    def test_the_task_anchors_the_component_it_is_in(self):
+        """Task tokens on the far chain: the pass must keep THEIR component
+        and drop the other, not the other way round."""
+        chain_id, coords, resolved = two_chains()
+        forced = np.zeros(140, dtype=bool)
+        forced[100:120] = True
+        selected = torch.tensor(list(range(50)) + self.ISLAND)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=70, forced=forced)
+        kept = set(out.tolist())
+        self.assertTrue(set(self.ISLAND) <= kept)
+        self.assertFalse(kept & set(range(50)), "the unanchored lobe survived")
+
+    def test_it_is_skipped_when_nothing_was_cropped(self):
+        """An assembly that was never cut is the structure as deposited. A
+        distant chain in it is data, not debris."""
+        chain_id, coords, resolved = two_chains()
+        selected = torch.arange(140)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=140)
+        np.testing.assert_array_equal(np.asarray(out), np.arange(140))
+
+    def test_a_non_positive_crop_size_is_skipped(self):
+        """Test sets ship `crop_size: -1`, meaning no crop at all."""
+        chain_id, coords, resolved = two_chains()
+        selected = torch.arange(140)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=-1)
+        np.testing.assert_array_equal(np.asarray(out), np.arange(140))
+
+    def test_it_never_exceeds_the_budget(self):
+        chain_id, coords, resolved = two_chains()
+        for crop_size in (10, 25, 55, 80):
+            selected = torch.tensor(list(range(50)) + self.ISLAND)
+            out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                         crop_size=crop_size)
+            self.assertLessEqual(len(out), max(crop_size, len(selected)))
+
+    def test_it_steps_over_unresolved_tokens_and_keeps_growing(self):
+        """An unplaceable token is not context -- the distance ranking set
+        it to inf for the same reason -- but it is not a reason to stop
+        growing a chain that continues past it.
+
+        Stopping wasted the budget outright: an untrimmed antibody at crop
+        512 came back with 333 tokens because growth hit the constant
+        domain's disorder and gave up there.
+        """
+        chain_id, coords, resolved = two_chains()
+        resolved[50:60] = False
+        selected = torch.tensor(list(range(50)) + self.ISLAND)
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=70)
+        kept = set(out.tolist())
+        self.assertFalse(kept & set(range(50, 60)), "took an unplaceable token")
+        self.assertIn(60, kept, "growth stopped at the gap instead of over it")
+        self.assertEqual(len(out), 70, "budget was left unspent")
+
+    def test_everything_dropped_returns_the_original(self):
+        """A safety rail: a crop of debris is still better than no crop.
+
+        The task is on chain 0 but none of it got selected, so every
+        selected run is a short fragment of a task chain and the length
+        test takes them all.
+        """
+        chain_id, coords, resolved = two_chains()
+        forced = np.zeros(140, dtype=bool)
+        forced[90] = True                     # chain 0, and NOT selected
+        selected = torch.tensor([0, 1, 10, 11, 20, 21])
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=6, forced=forced)
+        np.testing.assert_array_equal(np.asarray(out), np.asarray(selected))
+
+    def test_with_no_task_at_all_nothing_is_called_debris(self):
+        """A plain folding sample has no chain the length test applies to,
+        so only the island test can drop anything."""
+        chain_id, coords, resolved = two_chains(gap=5.0)
+        selected = torch.tensor(list(range(50)) + [100, 101])
+        out = enforce_crop_coherence(selected, coords, chain_id, resolved,
+                                     crop_size=52)
+        self.assertTrue({100, 101} <= set(out.tolist()))
+
+
+class _FakeAtoms:
+    def __init__(self, asym):
+        self.asym_id_int = np.asarray(asym)
+
+
+class _FakeTokens:
+    def __init__(self, n):
+        self._centres = np.arange(n)
+
+    def get_annotation(self, name):
+        return self._centres
+
+
+class _FixedRng:
+    def __init__(self, pick):
+        self._pick = pick
+
+    def choices(self, population, k=1, weights=None):
+        return [self._pick]
+
+
+class TestContiguousIsSkippedForAScatteredTask(unittest.TestCase):
+    """ContiguousCropping models the task as ONE solid interval per chain.
+
+    It takes (min, max) of the task tokens on a chain and treats everything
+    between as owed. A scattered task breaks that silently: measured on an
+    interface sample, 18 tokens across local 15..177 of one chain and 60
+    across 0..164 of another claimed 328 tokens of a 256-token crop, and
+    the method kept 41 of 78 task tokens.
+
+    Keyed on the MASK and per sample, not per dataset: `spatial_only` is
+    the per-dataset form and it changed the crop method for 14 of 40 rows
+    that had no design task at all.
+    """
+
+    @staticmethod
+    def _crop(task_mask, n=100, drawn="ContiguousCropping"):
+        crop = DesignCropper.__new__(DesignCropper)
+        crop.cand_crop_methods = ["ContiguousCropping", "SpatialCropping",
+                                  "SpatialInterfaceCropping"]
+        crop.method_weights = [0.2, 0.4, 0.4]
+        crop.spatial_only = False
+        crop.rng = _FixedRng(drawn)
+        crop.task_token_mask = task_mask
+        crop.token_array = _FakeTokens(n)
+        crop.atom_array = _FakeAtoms([0] * 60 + [1] * 40)
+        return crop
+
+    def test_one_run_on_one_chain_keeps_contiguous(self):
+        mask = np.zeros(100, dtype=bool)
+        mask[10:40] = True
+        self.assertTrue(self._crop(mask).task_is_one_run())
+        self.assertEqual(self._crop(mask).random_crop_method(),
+                         "ContiguousCropping")
+
+    def test_two_chains_force_spatial(self):
+        mask = np.zeros(100, dtype=bool)
+        mask[10:40] = True
+        mask[70:75] = True
+        self.assertFalse(self._crop(mask).task_is_one_run())
+        self.assertEqual(self._crop(mask).random_crop_method(),
+                         "SpatialCropping")
+
+    def test_a_hole_in_one_chain_forces_spatial(self):
+        mask = np.zeros(100, dtype=bool)
+        mask[10:20] = True
+        mask[30:40] = True
+        self.assertFalse(self._crop(mask).task_is_one_run())
+
+    def test_no_task_is_left_alone(self):
+        """The plain-folding share must draw exactly what it drew before."""
+        self.assertTrue(self._crop(None).task_is_one_run())
+        self.assertEqual(self._crop(None).random_crop_method(),
+                         "ContiguousCropping")
+
+    def test_an_empty_mask_is_left_alone(self):
+        self.assertTrue(
+            self._crop(np.zeros(100, dtype=bool)).task_is_one_run())
+
+    def test_a_spatial_draw_is_never_touched(self):
+        mask = np.zeros(100, dtype=bool)
+        mask[10:40] = True
+        mask[70:75] = True
+        self.assertEqual(
+            self._crop(mask, drawn="SpatialInterfaceCropping")
+            .random_crop_method(), "SpatialInterfaceCropping")
+
+
+class TestGeneratePinsTheCropMode:
+    """`task_mode='generate'` pins `design.crop_mode` to `span`.
+
+    The rest of the ladder is antibody vocabulary -- `paratope` and
+    `paratope+epitope` both name parts of a Fab, and the shipped default is
+    `paratope+epitope`. The epitope half is not merely misnamed on a
+    general corpus: those marks are scattered contact residues on the
+    partner chain, so unioning them makes the task mask discontiguous and
+    ContiguousCropping cannot honour it.
+    """
+
+    @staticmethod
+    def _dataset(**design):
+        from mol.data.pipeline.dataset import BaseSingleDataset
+
+        cfg = {"enable": True, "task_mode": "abselector",
+               "crop_mode": "paratope+epitope"}
+        cfg.update(design)
+        ds = BaseSingleDataset.__new__(BaseSingleDataset)
+        ds.design_configs = cfg
+        ds._design_schedule = None
+        ds._spatial_only_announced = False
+        ds._crop_mode_announced = False
+        ds.name = "probe"
+        ds.cropping_configs = {"method_weights": [0.2, 0.4, 0.4],
+                               "crop_size": 256}
+        return ds
+
+    def test_abselector_is_untouched(self):
+        assert self._dataset().design_crop_mode == "paratope+epitope"
+
+    def test_abselector_keeps_any_mode_it_names(self):
+        for mode in ("paratope", "loops", "none"):
+            assert self._dataset(crop_mode=mode).design_crop_mode == mode
+
+    def test_generate_is_pinned_to_span(self):
+        assert self._dataset(task_mode="generate").design_crop_mode == "span"
+
+    def test_generate_is_pinned_even_when_it_asked_for_loops(self):
+        assert self._dataset(task_mode="generate",
+                             crop_mode="loops").design_crop_mode == "span"
+
+    def test_design_off_has_no_task_at_all(self):
+        assert self._dataset(enable=False).design_crop_mode == "none"
 
 
 if __name__ == "__main__":

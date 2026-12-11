@@ -42,7 +42,8 @@ from dfutils.launch.anyscale import submit as submit_anyscale  # noqa: E402
 from dfutils.launch.rayjob import DEFAULT_EXCLUDES, RayJobSpec  # noqa: E402
 from dfutils.launch.rayjob import submit as submit_ray  # noqa: E402
 from dfutils.versioning import mint_id  # noqa: E402
-from mol.launch.sft import add_common_args, build_spec  # noqa: E402
+from mol.launch.sft import (  # noqa: E402
+    add_common_args, build_spec, check_biotite_pin)
 
 def entrypoint(args: argparse.Namespace, run_name: str) -> str:
     """
@@ -68,6 +69,10 @@ def entrypoint(args: argparse.Namespace, run_name: str) -> str:
         parts += ["--gpus-per-worker", str(args.gpus_per_worker)]
     if args.max_failures:
         parts += ["--max-failures", str(args.max_failures)]
+    # Only meaningful alongside a retry budget, and the worker is where the
+    # policy is installed -- so it has to travel in the entrypoint.
+    if getattr(args, "retry_oom", False):
+        parts += ["--retry-oom"]
     if args.storage_path:
         parts += ["--storage-path", args.storage_path]
     if getattr(args, "smoke", False):
@@ -173,11 +178,28 @@ def main(argv_in: Optional[list[str]] = None) -> int:
                              "wandb run. Omit to mint a new xid.")
     parser.add_argument("--max-failures", type=int, default=0,
                         help="worker-group restarts on failure or preemption")
+    parser.add_argument("--retry-oom", action="store_true",
+                        help="let an OOM spend a retry like any other error. "
+                             "Off by default: the next attempt runs the same "
+                             "config on the same sample and fails identically")
     parser.add_argument("--storage-path", default=None,
                         help="Ray Train run storage; shared path on multi-node")
     parser.add_argument("--smoke", action="store_true",
                         help="submit a job that only resolves and prints the "
                              "spec -- proves the submit path without training")
+    # Both write `args.pip`, so build_spec reads one value: a list replaces
+    # the spec's `job.pip` outright, and `--no-pip` empties it. `None` --
+    # neither flag given -- leaves the YAML alone. Mutually exclusive
+    # because "clear it, then add one" is better said as a plain `--pip`.
+    pip_group = parser.add_mutually_exclusive_group()
+    pip_group.add_argument("--pip", action="append", default=None,
+                           metavar="SPEC",
+                           help="replace the spec's job.pip; repeatable, "
+                                "e.g. --pip biotite==1.6.0")
+    pip_group.add_argument("--no-pip", action="store_const", const=[],
+                           dest="pip",
+                           help="install nothing extra -- use the image's "
+                                "own packages")
     args = parser.parse_args(argv_in)
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(message)s",
@@ -194,6 +216,9 @@ def main(argv_in: Optional[list[str]] = None) -> int:
     # Resolve the spec exactly as the cluster will, so validation and the dry
     # run describe the run that is actually about to happen.
     spec, argv = build_spec(args)
+    # After build_spec, so it judges the pip list `--pip`/`--no-pip` actually
+    # resolved to. Submit-side only -- see the function's docstring.
+    check_biotite_pin(spec.flags, spec.job)
 
     # After build_spec, so the recorded command is the one that passed
     # validation rather than one that might not have.

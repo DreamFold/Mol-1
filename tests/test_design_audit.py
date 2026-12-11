@@ -40,7 +40,7 @@ CONFIG = {
 def obs(mode="loop_design", *, blanked=10, window=10, window_size=3,
         trimmed=100, task="specify_none", contacts=0, n_binding=0,
         n_not_binding=0, design_post=None, binding_post=0,
-        banked=228, crop_tokens=384):
+        banked=228, crop_tokens=384, context=-1):
     """One observation, with everything conforming unless overridden.
 
     `banked` defaults to a set that FITS the crop, so the blanked-token
@@ -64,6 +64,12 @@ def obs(mode="loop_design", *, blanked=10, window=10, window_size=3,
         "n_binding": n_binding,
         "n_not_binding": n_not_binding,
         "design_tokens_post_crop": blanked if design_post is None else design_post,
+        # `-1` means "pick the conforming value": ample context when the
+        # sample designed anything, and None when it did not, because a
+        # plain-folding sample is not evidence about stranding.
+        "own_chain_context": (
+            (200 if (blanked if design_post is None else design_post) else None)
+            if context == -1 else context),
         "binding_tokens_post_crop": binding_post,
         "has_binding_feature": True,
     }
@@ -298,6 +304,7 @@ class TestObserveSample(unittest.TestCase):
 
     class _Blank:
         mode = "loop_design"
+        instance = 0            # BlankResult's own field; -1 means no antibody
         window = (1, 2)
         blanked_residues = 7
         blanked_of_window = (7, 10)
@@ -348,7 +355,7 @@ class TestObserveSample(unittest.TestCase):
             self.assertIsInstance(value, (int, float, str, bool, type(None)), key)
 
 
-SPEC = str(REPO / "config" / "train" / "sft.yaml")
+SPEC = str(REPO / "config" / "train" / "generator.yaml")
 
 
 class TestSpecEnv(unittest.TestCase):
@@ -436,7 +443,7 @@ class TestSpecEnv(unittest.TestCase):
 
         from mol.design.audit import check_caches
 
-        here = str(REPO / "config" / "train" / "sft.yaml")
+        here = str(REPO / "config" / "train" / "generator.yaml")
         check_caches(SimpleNamespace(data=SimpleNamespace(
             ccd_components_file=here, ccd_components_rdkit_mol_file=here)))
 
@@ -473,7 +480,7 @@ class TestEndToEnd(unittest.TestCase):
 
         sets = [f"train_crop_size={crop_size}"]
         sets += [f"{k}={v}" for k, v in overrides.items()]
-        configs = resolve_config("config/train/sft.yaml", sets)
+        configs = resolve_config("config/train/generator.yaml", sets)
         return draw(configs, n, "design_demo", seed=42, dataset_dir=str(DEMO))
 
     def test_the_shipped_spec_resolves_and_audits(self):
@@ -532,7 +539,7 @@ class TestEndToEnd(unittest.TestCase):
         spec must keep naming a table that exists, or the trim goes back to
         being inert -- now loudly, since `check_config` refuses it."""
         import yaml
-        spec = yaml.safe_load((REPO / "config" / "train" / "sft.yaml").read_text())
+        spec = yaml.safe_load((REPO / "config" / "train" / "generator.yaml").read_text())
         path = Path(spec["flags"]["data.design.fv_spans_path"])
         if not path.is_file():
             self.skipTest(f"no numbering table at {path}")
@@ -642,3 +649,433 @@ class TestMetricNamespace(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTheModeVerdictMatchesThePromise:
+    """The configured shares are not always the promised ones, and judging
+    against the raw config reported a broken schedule in both cases where
+    they differ. A conformance table that cries wolf is worse than none:
+    the reader learns to discount it, which is the whole asset.
+    """
+
+    @staticmethod
+    def _audit(cfg: dict, samples):
+        from mol.design.audit import DesignAudit
+
+        base = {"full_fold": 0.2, "loop_fold": 0.2, "loop_design": 0.6,
+                "task_mode": "abselector", "mask_full_prob": 0.5}
+        base.update(cfg)
+        audit = DesignAudit(base)
+        for mode, has_instance in samples:
+            # Default-filled: `observe` reads a dozen keys and this test is
+            # about two of them. Spelling the rest out made the test fail
+            # for the wrong reason every time an unrelated one was added.
+            class _Obs(dict):
+                def __missing__(self, key):
+                    return 0
+
+            obs = _Obs(mode=mode, has_instance=has_instance,
+                       full_window=None, binding_task="")
+            audit.observe(obs)
+        return {r.name: r for r in audit.rates()}
+
+    def test_generate_is_judged_against_the_pin_not_the_config(self):
+        # Configured 0.2/0.2/0.6, pinned to 1/0/0. All full_fold is CORRECT.
+        rows = self._audit({"task_mode": "generate"},
+                           [("full_fold", False)] * 80)
+        assert rows["mode.full_fold"].expected == 1.0
+        assert rows["mode.loop_fold"].expected == 0.0
+        assert rows["mode.full_fold"].conforms, rows["mode.full_fold"]
+
+    def test_generate_that_somehow_drew_a_loop_mode_is_still_flagged(self):
+        # The pin is a promise, so breaking it must still be visible --
+        # `expected=None` would have hidden a genuinely broken schedule.
+        rows = self._audit({"task_mode": "generate"},
+                           [("full_fold", False)] * 40 +
+                           [("loop_design", True)] * 40)
+        assert not rows["mode.loop_design"].conforms
+
+    def test_a_corpus_with_no_cdr_table_gets_no_verdict(self):
+        # blank.py forces full_fold per sample WITHOUT drawing when there is
+        # no antibody instance, so the configured shares never applied and
+        # nothing was promised.
+        rows = self._audit({}, [("full_fold", False)] * 80)
+        assert rows["mode.full_fold"].expected is None
+        assert rows["mode.full_fold"].conforms
+
+    def test_an_antibody_corpus_is_still_held_to_the_config(self):
+        # The case the table exists for: instances present, so the schedule
+        # really did apply and an all-full_fold run is a real finding.
+        rows = self._audit({}, [("full_fold", True)] * 80)
+        assert rows["mode.full_fold"].expected == 0.2
+        assert not rows["mode.full_fold"].conforms
+
+
+class TestGenerateModeCropSurvival(unittest.TestCase):
+    """The xid 439 class of failure: correct mask, useless crop.
+
+    Everything the audit already measured was right on that run -- the
+    mode share, the blanked count, the tokens reaching the loss -- and the
+    model still trained at 16.5 A designed-RMSD, because the crop grew
+    around an antibody paratope the sample was not designing and evicted
+    the designed chain. These are the checks that would have said so.
+    """
+
+    GEN = {**CONFIG, "task_mode": "generate",
+           "full_fold": 1.0, "loop_fold": 0.0, "loop_design": 0.0,
+           "full_fold_design_rate": 0.8}
+
+    # -- the stranding alarm ----------------------------------------------
+    def test_a_stranded_span_is_a_violation(self):
+        a = audit_of([obs("full_fold", context=0)] * 30, **self.GEN)
+        self.assertIn("design_region_is_stranded", a.violations)
+        self.assertEqual(a.violations["design_region_is_stranded"][0], 30)
+
+    def test_ample_context_is_not(self):
+        a = audit_of([obs("full_fold", context=120)] * 30, **self.GEN)
+        self.assertNotIn("design_region_is_stranded", a.violations)
+
+    def test_the_threshold_is_inclusive_at_the_bottom(self):
+        from mol.design.audit import STRANDED_CONTEXT
+
+        ok = audit_of([obs("full_fold", context=STRANDED_CONTEXT)] * 30,
+                      **self.GEN)
+        bad = audit_of([obs("full_fold", context=STRANDED_CONTEXT - 1)] * 30,
+                       **self.GEN)
+        self.assertNotIn("design_region_is_stranded", ok.violations)
+        self.assertIn("design_region_is_stranded", bad.violations)
+
+    def test_a_folding_sample_is_not_evidence_either_way(self):
+        """No design, no opinion -- counting it as 0 context would both
+        fire the alarm and drag the mean down."""
+        a = audit_of([obs("full_fold", blanked=0, window=0)] * 30, **self.GEN)
+        self.assertNotIn("design_region_is_stranded", a.violations)
+        self.assertEqual(a.tally.count("context.observed"), 0)
+
+    def test_the_alarm_also_guards_abselector(self):
+        """It is a property of the crop, not of the task mode. abselector
+        clears it by a wide margin today; a regression there would be the
+        same bug wearing a different hat."""
+        a = audit_of([obs("loop_design", context=0)] * 30)
+        self.assertIn("design_region_is_stranded", a.violations)
+
+    # -- the tallies that were mode-gated ---------------------------------
+    def test_a_generate_span_is_measured_at_all(self):
+        """`full_fold` is every sample under the pin, so keying the design
+        tallies on `mode == loop_design` recorded NOTHING about a generate
+        run -- which is why xid 439 looked healthy for hours."""
+        a = audit_of([obs("full_fold", blanked=12, window=20)] * 30,
+                     **self.GEN)
+        self.assertEqual(a.tally.count("blanked_residues"), 30)
+        self.assertAlmostEqual(a.tally.mean("blanked_residues"), 12.0)
+        self.assertAlmostEqual(a.tally.mean("design_tokens_post_crop"), 12.0)
+        self.assertAlmostEqual(a.tally.mean("own_chain_context"), 200.0)
+
+    def test_abselector_tallies_are_unchanged(self):
+        """The extra clause must not move an existing number, or no two
+        runs either side of this change are comparable."""
+        a = audit_of([obs("loop_design", blanked=10, window=10)] * 30
+                     + [obs("full_fold", blanked=0, window=0)] * 30)
+        self.assertEqual(a.tally.count("blanked_residues"), 30)
+        self.assertAlmostEqual(a.tally.mean("blanked_residues"), 10.0)
+
+    def test_window_size_is_not_averaged_where_it_does_not_apply(self):
+        """A generate span belongs to no CDR group, so `window_size` is 0
+        on every sample and a reported mean of 0 reads as a collapsed
+        window rather than an inapplicable quantity."""
+        a = audit_of([obs("full_fold", window_size=0, window=20)] * 30,
+                     **self.GEN)
+        self.assertEqual(a.tally.count("window_size"), 0)
+        self.assertNotIn("mean_window_size", a.metrics(prefix=""))
+        # the region size is still reported, under the name that means it
+        self.assertAlmostEqual(a.tally.mean("window_residues"), 20.0)
+
+    # -- checks that used to accuse a healthy generate config -------------
+    def test_only_loop_design_blanks_is_an_abselector_invariant(self):
+        """Under the pin every blanking sample IS a full_fold sample. This
+        fired 50 times on a 60-sample generate audit, all correct."""
+        a = audit_of([obs("full_fold", blanked=12, window=20)] * 50,
+                     **self.GEN)
+        self.assertNotIn("only_loop_design_blanks", a.violations)
+
+    def test_but_it_still_bites_under_abselector(self):
+        a = audit_of([obs("full_fold", blanked=12, window=20)] * 50)
+        self.assertIn("only_loop_design_blanks", a.violations)
+
+    def test_the_inert_check_reads_the_knob_that_matters(self):
+        """`generate` pins loop_design to 0, so the old check reported
+        'loop_design is configured at 0.6 but not one of 60 samples drew
+        it' against a run that was designing perfectly well."""
+        designing = audit_of([obs("full_fold", blanked=12, window=20)] * 30,
+                             **self.GEN)
+        self.assertNotIn("nothing_is_ever_designed",
+                         designing.aggregate_violations())
+
+    def test_a_generate_run_that_designs_nothing_is_still_caught(self):
+        silent = audit_of([obs("full_fold", blanked=0, window=0)] * 30,
+                          **self.GEN)
+        found = silent.aggregate_violations()
+        self.assertIn("nothing_is_ever_designed", found)
+        self.assertIn("full_fold_design_rate", found["nothing_is_ever_designed"])
+
+    # -- the rate that actually splits design from folding ----------------
+    def test_full_fold_design_rate_is_judged_under_generate(self):
+        """The three mode shares are all pin and carry no information, so
+        this is the only rate on the table with anything to say."""
+        a = audit_of([obs("full_fold", blanked=12, window=20)] * 80
+                     + [obs("full_fold", blanked=0, window=0)] * 20,
+                     **self.GEN)
+        row = rate(a, "full_fold_design_rate")
+        self.assertEqual(row.expected, 0.8)
+        self.assertAlmostEqual(row.realised, 0.8)
+        self.assertTrue(row.conforms)
+
+    def test_a_rate_the_blanker_ignored_is_visible(self):
+        a = audit_of([obs("full_fold", blanked=12, window=20)] * 20
+                     + [obs("full_fold", blanked=0, window=0)] * 80,
+                     **self.GEN)
+        self.assertFalse(rate(a, "full_fold_design_rate").conforms)
+
+    def test_it_is_absent_under_abselector_where_it_is_never_read(self):
+        a = audit_of([obs("loop_design")] * 30)
+        self.assertNotIn("full_fold_design_rate",
+                         {r.name for r in a.rates()})
+
+    def test_a_pinned_rate_realised_exactly_conforms(self):
+        """60 of 60 against a configured 1.0 reported OFF, because the
+        Wilson upper endpoint came back as 0.9999999999999999. A pin is
+        the one rate that CAN land exactly on its target."""
+        a = audit_of([obs("full_fold", blanked=0, window=0)] * 60, **self.GEN)
+        self.assertTrue(rate(a, "mode.full_fold").conforms)
+        self.assertTrue(rate(a, "mode.loop_design").conforms)
+
+    # -- total eviction ----------------------------------------------------
+    def test_a_fully_evicted_span_is_reported_once(self):
+        """`crop_keeps_blanked_tokens` already covers the case where the
+        crop PROMISED to keep them. This covers the rest -- and the two
+        must never name the same sample, or a reader double-counts."""
+        a = audit_of([obs("full_fold", blanked=12, window=20, design_post=0,
+                          context=None)] * 30,
+                     **{**self.GEN, "crop_mode": "none"})
+        self.assertIn("design_evicted_by_crop", a.violations)
+        self.assertNotIn("crop_keeps_blanked_tokens", a.violations)
+
+    def test_a_guaranteeing_crop_mode_reports_it_as_a_broken_promise(self):
+        a = audit_of([obs("full_fold", blanked=12, window=20, design_post=0,
+                          context=None)] * 30,
+                     **self.GEN)
+        self.assertIn("crop_keeps_blanked_tokens", a.violations)
+        self.assertNotIn("design_evicted_by_crop", a.violations)
+
+    def test_a_surviving_span_is_neither(self):
+        a = audit_of([obs("full_fold", blanked=12, window=20)] * 30,
+                     **self.GEN)
+        self.assertEqual(a.violations, {})
+        self.assertAlmostEqual(rate(a, "design.survived_crop").realised, 1.0)
+
+
+class TestObserveSampleMeasuresContext(unittest.TestCase):
+    """`own_chain_context` is read off the FINISHED feature dict.
+
+    Pre-crop it is always ample and says nothing; `asym_id` is the only
+    thing left in the batch that still records which tokens were
+    neighbours.
+    """
+
+    class _Blank(TestObserveSample._Blank):
+        pass
+
+    def _obs(self, design, asym):
+        import torch
+
+        feats = {"design_mask": torch.tensor(design)}
+        if asym is not None:
+            feats["asym_id"] = torch.tensor(asym)
+        return observe_sample(self._Blank(), feats)
+
+    def test_it_counts_only_the_designed_chains(self):
+        # chain 0 carries the design and has 3 other tokens; chain 1 has 4
+        # tokens and must not be counted as context for it.
+        got = self._obs([True, False, False, False, False, False, False, False],
+                        [0, 0, 0, 0, 1, 1, 1, 1])
+        self.assertEqual(got["own_chain_context"], 3)
+
+    def test_a_span_across_two_chains_counts_both(self):
+        got = self._obs([True, False, False, True, False, False],
+                        [0, 0, 0, 1, 1, 1])
+        self.assertEqual(got["own_chain_context"], 4)
+
+    def test_nothing_designed_gives_no_opinion(self):
+        got = self._obs([False, False, False], [0, 0, 1])
+        self.assertIsNone(got["own_chain_context"])
+
+    def test_a_set_prepared_without_asym_id_gives_no_opinion(self):
+        got = self._obs([True, False, False], None)
+        self.assertIsNone(got["own_chain_context"])
+
+    def test_a_length_mismatch_gives_no_opinion_rather_than_raising(self):
+        """Belt and braces: `asym_id` is per-token and so is `design_mask`,
+        but an observation that cannot be trusted must not take the batch
+        down with it -- this rides inside the training loop."""
+        got = self._obs([True, False, False], [0, 0])
+        self.assertIsNone(got["own_chain_context"])
+
+    def test_it_stays_a_plain_scalar(self):
+        got = self._obs([True, False, False], [0, 0, 0])
+        self.assertIsInstance(got["own_chain_context"], int)
+
+
+class TestTheDatasetResolver(unittest.TestCase):
+    """One place decides what a dataset name means.
+
+    The notebook and the preflight both build a `BaseSingleDataset`, and
+    when they built it differently they audited different corpora while
+    printing the same name. The resolver exists so that cannot happen.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from mol.design.audit import resolve_config
+
+        cls.cfg = resolve_config(SPEC, [])
+
+    def test_a_declared_set_brings_its_whole_base_info(self):
+        """Not just the three paths. `exclusion`, `max_n_token`, `pdb_list`
+        and `use_reference_chains_only` all FILTER ROWS, so a caller that
+        takes only the paths audits a corpus the run never draws from --
+        protenix keeps 1.08M of 1.42M rows once `exclusion` applies."""
+        from mol.design.audit import dataset_params
+
+        got = dataset_params(self.cfg, "protenix")
+        self.assertIn("mmcif_bioassembly", str(got["bioassembly_dict_dir"]))
+        self.assertIn("exclusion", got)
+        self.assertIn("max_n_token", got)
+        self.assertEqual(got["name"], "protenix")
+
+    def test_a_prepared_directory_uses_the_convention(self):
+        from mol.design.audit import dataset_params
+
+        got = dataset_params(self.cfg, "design_demo", dataset_dir="/tmp/xyz")
+        self.assertEqual(str(got["indices_fpath"]), "/tmp/xyz/indices.csv")
+        self.assertEqual(str(got["bioassembly_dict_dir"]), "/tmp/xyz/bioassembly")
+        # it has no cropping config of its own, so it borrows a real one
+        self.assertIn("crop_size", got["cropping_configs"])
+
+    def test_an_undeclared_name_with_no_directory_names_the_alternatives(self):
+        from mol.design.audit import dataset_params
+
+        with self.assertRaises(SystemExit) as caught:
+            dataset_params(self.cfg, "not_a_dataset")
+        self.assertIn("protenix", str(caught.exception))
+
+    def test_a_declared_set_crops_the_way_it_declares(self):
+        from mol.design.audit import dataset_params
+
+        got = dataset_params(self.cfg, "protenix")["cropping_configs"]
+        self.assertEqual(got,
+                         self.cfg.data["protenix"].cropping_configs.to_dict())
+
+    def test_cropping_can_be_borrowed_explicitly(self):
+        """`posebusters_0925` and not another train set: it declares a
+        genuinely different crop, so this fails if the override is ignored.
+        Two sets that happen to share a crop size would pass either way."""
+        from mol.design.audit import dataset_params
+
+        borrowed = dataset_params(self.cfg, "protenix",
+                                  cropping_from="posebusters_0925")
+        self.assertEqual(
+            borrowed["cropping_configs"],
+            self.cfg.data["posebusters_0925"].cropping_configs.to_dict())
+        self.assertNotEqual(borrowed["cropping_configs"],
+                            self.cfg.data["protenix"].cropping_configs.to_dict())
+
+    def test_strict_turns_off_the_retry_loop(self):
+        """`random_sample_if_failed` swaps in a different random row and
+        logs `[skip data 13]`, turning one clear error into ten confusing
+        ones. protenix declares it True; a notebook must not inherit that."""
+        from mol.design.audit import dataset_params
+
+        self.assertTrue(
+            self.cfg.data["protenix"].base_info.random_sample_if_failed)
+        self.assertFalse(dataset_params(self.cfg, "protenix")["random_sample_if_failed"])
+        self.assertTrue(
+            dataset_params(self.cfg, "protenix", strict=False)["random_sample_if_failed"])
+
+    def test_design_is_forced_on(self):
+        """Auditing the design pipeline with design off measures nothing."""
+        from mol.design.audit import dataset_params
+
+        self.assertTrue(dataset_params(self.cfg, "protenix")["design"]["enable"])
+
+    def test_declared_lists_only_real_datasets(self):
+        from mol.design.audit import declared_datasets
+
+        names = declared_datasets(self.cfg)
+        self.assertIn("protenix", names)
+        self.assertIn("design_train", names)
+        self.assertNotIn("design", names)      # the knob block, not a dataset
+
+
+class TestTheBiotiteProbe(unittest.TestCase):
+    """A kernel that cannot read the data must say so HERE.
+
+    Under the wrong biotite the symptom lands inside a worker, is swallowed
+    by the dataset's retry loop and reported as `[skip data 13]` -- so a
+    wrong kernel reads as bad data. It bites on every dataset SWITCH,
+    because design_* and protenix* need different versions and no
+    interpreter has both.
+    """
+
+    def test_a_missing_directory_is_named(self):
+        from mol.design.audit import check_pickles_readable
+
+        with self.assertRaises(RuntimeError) as caught:
+            check_pickles_readable("/tmp/definitely-not-here")
+        self.assertIn("no bioassembly pickles", str(caught.exception))
+
+    def test_the_table_covers_every_declared_corpus_with_data(self):
+        """A dataset absent from the table gets a guessed version instead of
+        a measured one, which is how the 37-minute failure of xid 423
+        happened."""
+        from mol.design.audit import PICKLE_BIOTITE
+
+        for name in ("protenix", "protenix_recentPDB", "design_train",
+                     "design_eval", "design_demo", "pharma_targets"):
+            self.assertIn(name, PICKLE_BIOTITE, name)
+
+    def test_the_two_families_disagree(self):
+        """The reason a single kernel cannot serve both."""
+        from mol.design.audit import PICKLE_BIOTITE
+
+        self.assertNotEqual(PICKLE_BIOTITE["protenix"],
+                            PICKLE_BIOTITE["design_train"])
+
+    def test_it_is_the_same_table_the_submit_guard_reads(self):
+        from mol.design.audit import PICKLE_BIOTITE as a
+        from mol.launch.sft import PICKLE_BIOTITE as b
+
+        self.assertIs(a, b)
+
+
+class TestAntibodyKnobsAreNotJudgedOnNonAntibodyData(unittest.TestCase):
+    """`crop_to_fv` and the binding tasks need an antibody to do anything.
+
+    On protenix under `generate` neither can fire, and reporting them as
+    "on and inert" accuses the config of something the DATA decided -- on
+    exactly the corpus the mode exists for.
+    """
+
+    NO_AB = [dict(obs("full_fold", blanked=12, window=20, trimmed=0,
+                      task=""), has_instance=False) for _ in range(40)]
+    WITH_AB = [dict(obs("loop_design", trimmed=0, task=""),
+                    has_instance=True) for _ in range(40)]
+
+    def test_no_instances_means_no_verdict(self):
+        found = audit_of(self.NO_AB, task_mode="generate").aggregate_violations()
+        self.assertNotIn("crop_to_fv_is_inert", found)
+        self.assertNotIn("binding_sites_never_drawn", found)
+
+    def test_an_antibody_corpus_is_still_held_to_them(self):
+        found = audit_of(self.WITH_AB).aggregate_violations()
+        self.assertIn("crop_to_fv_is_inert", found)
+        self.assertIn("binding_sites_never_drawn", found)

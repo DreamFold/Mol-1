@@ -86,6 +86,11 @@ data_configs = {
     # For SFT: Antibody CDR design: blank CDR loops at load time. Off by default.
     "design": {
         "enable": False,
+        # design sample: "abselector" (CDRs only) : "generate"
+        # (also designs a random span on a full_fold sample).
+        "task_mode": "abselector",
+        # Used with task_mode "abselector".
+        # For "generate" full_fold is set to 1.0 rest are ignored
         "full_fold": 0.2,
         "loop_fold": 0.2,
         "loop_design": 0.6,
@@ -99,14 +104,12 @@ data_configs = {
         "fv_spans_path": "",
         "crop_mode": "paratope+epitope",
         "crop_spatial_only": True,
-        # What a design sample is: "abselector" (CDRs only) : "generate"
-        # (also designs a random span on a full_fold sample).
-        "task_mode": "abselector",
-        # generate only. Chance a full_fold sample designs, and the span
-        # length in residues. Rate is not 1.0 -- see blank.py.
-        "full_fold_design_rate": 0.3,
+        # generate only. Chance a full_fold sample designs.
+        "full_fold_design_rate": 0.8,
         "full_fold_span_min": 5,
-        "full_fold_span_max": 30,
+        "full_fold_span_max": 20,
+        # generate only. Chance the span must touch another chain. 1.0 = PPI only.
+        "interface_bias": 0.5,
         # Residue identity mechanism: "sequence" : "codebook"
         "identity": "codebook",
         "codebook_reference": "zero",

@@ -77,7 +77,7 @@ def check_config(configs: Any) -> dict[str, bool]:
     # unknown task_mode, but it does so on the first sample a WORKER draws,
     # which is after the cluster has spun up and the checkpoint has loaded.
     # Checking here fails at submit instead.
-    from mol.design.blank import TASK_MODES
+    from mol.design.task import TASK_MODES, task_for
 
     task_mode = str(_get(configs, "data", "design", "task_mode",
                          default="abselector") or "abselector")
@@ -87,7 +87,53 @@ def check_config(configs: Any) -> dict[str, bool]:
             f"'abselector' (antibody CDR tasks only) or 'generate' "
             f"(also designs a random span on a full_fold sample)")
 
-    if task_mode == "generate":
+    # Ask the task what it pins rather than restating it here. This block
+    # exists to TELL the reader about the pins; it must not become a second
+    # place that decides them.
+    task = task_for({"task_mode": task_mode})
+    if task.schedule_shares() is not None:
+        # The pin is applied in `BaseSingleDataset.design_schedule`, and
+        # the run's own recorded config still shows the loop_* values it
+        # was given and will not be using -- so without this nothing tells
+        # a reader the difference. `check_design_consistency` says the same
+        # at submit; this one covers a trainer started directly.
+        ignored = {m: float(_get(configs, "data", "design", m, default=0.0))
+                   for m in ("loop_fold", "loop_design")}
+        ignored = {m: v for m, v in ignored.items() if v}
+        if ignored:
+            logger.warning(
+                "data.design.task_mode='generate' pins full_fold=1.0, so %s "
+                "%s ignored. Both name a CDR window and the generate path "
+                "designs a random span instead; set task_mode='abselector' "
+                "to run the CDR tasks.",
+                ignored, "is" if len(ignored) == 1 else "are")
+
+        # The other generate pin, applied in
+        # `BaseSingleDataset.crop_spatial_only`. Same reason as above: the
+        # recorded config still reads True and nothing else would tell a
+        # reader the crop mix was base Mol-1's rather than spatial-only.
+        if bool(_get(configs, "data", "design", "crop_spatial_only",
+                     default=True)):
+            logger.warning(
+                "data.design.task_mode='generate' pins "
+                "crop_spatial_only=False, so the crop method mix is base "
+                "Mol-1's. Barring ContiguousCropping outright is too blunt: "
+                "a generate task mask is ONE contiguous run on one chain, "
+                "which that method honours. The cropper moves the sample to "
+                "SpatialCropping only when the mask is not one run.")
+
+        # The third generate pin, applied in
+        # `BaseSingleDataset.design_crop_mode`.
+        mode = str(_get(configs, "data", "design", "crop_mode",
+                        default="paratope") or "paratope")
+        if task.crop_mode(mode) != mode:
+            logger.warning(
+                "data.design.task_mode='generate' pins crop_mode='span' "
+                "(config says %r). The rest of the ladder is antibody "
+                "vocabulary; the epitope marks are scattered across the "
+                "partner chain and make the task mask discontiguous, which "
+                "ContiguousCropping cannot honour.", mode)
+
         rate = float(_get(configs, "data", "design", "full_fold_design_rate",
                           default=0.3))
         lo = int(_get(configs, "data", "design", "full_fold_span_min", default=5))
@@ -100,6 +146,21 @@ def check_config(configs: Any) -> dict[str, bool]:
             raise ValueError(
                 f"data.design.full_fold_span_min/max are {lo}/{hi}; need "
                 f"1 <= min <= max")
+        bias = float(_get(configs, "data", "design", "interface_bias",
+                          default=0.0))
+        if not 0.0 <= bias <= 1.0:
+            raise ValueError(
+                f"data.design.interface_bias is {bias}; it is a probability "
+                f"and must be in [0, 1]")
+        if bias == 0.0:
+            # Worth saying out loud: the default run designs wherever the
+            # chain is longest, which on antibody-antigen data put only 11
+            # of 30 designed regions within 5 A of a partner chain. A run
+            # whose point is interface-conditioned refolding wants 1.0.
+            logger.warning(
+                "data.design.interface_bias=0 -- the span is drawn "
+                "near-uniformly over positions and will usually NOT touch "
+                "another chain. Set it to 1.0 for interface-only design.")
         if rate == 0.0:
             # Not an error -- a deliberate control arm. But it makes
             # `generate` behave exactly as `abselector`, and a reader of the
@@ -338,7 +399,7 @@ def check_config(configs: Any) -> dict[str, bool]:
     # architecture mismatch would stop being an exception and become a model
     # that scores badly for a day. Making each run opt out in writing keeps
     # the refusal where a mismatch is still possible.
-    # `config/train/sft.yaml` opts out; `train.py` then calls
+    # `config/train/generator.yaml` opts out; `train.py` then calls
     # `sequence_head.check_missing_keys()` straight after the load, which
     # permits only the ENABLED modules' own keys -- narrower than strict was.
     if (head or lora or mask_channel or epitope) and strict:

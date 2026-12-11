@@ -842,13 +842,71 @@ class TestGenerateMode(unittest.TestCase):
         self.assertEqual(r.instance, -1)
         self.assertGreater(r.blanked_residues, 0)
 
-    def test_the_crop_masks_are_absent_without_an_antibody(self):
-        """There is no Fv to bank and no paratope to centre on, so
-        `design_mask` alone is the task mask."""
+    # --- the crop masks: the task decides them, not the data ----------------
+    #
+    # These USED to assert that `generate` banks nothing and centres on
+    # nothing, which is what xid 439 trained on: `design_mask` alone as the
+    # task mask, and no centre, so the cropper grew the crop wherever it
+    # liked -- around the paratope on antibody data, and from an arbitrary
+    # seed elsewhere. The span survived every time and arrived with no
+    # neighbours, which the codebook cannot decode at any training budget.
+
+    def test_a_generate_span_banks_its_own_neighbours(self):
         r = blank_sample(long_chain(), rng(0), ONLY_FOLD, task_mode="generate",
-                         full_fold_design_rate=1.0)
+                         full_fold_design_rate=1.0, mask_full_prob=1.0)
+        self.assertTrue(r.design_mask.any())
+        self.assertIsNotNone(r.keep_mask)
+        # the span itself, and strictly more than the span
+        self.assertTrue((r.keep_mask | r.design_mask == r.keep_mask).all())
+        self.assertGreater(int(r.keep_mask.sum()), int(r.design_mask.sum()))
+
+    def test_the_crop_is_centred_on_the_design_and_nothing_else(self):
+        """`centre_token_mask` is where the crop GROWS FROM. Anything other
+        than the designed region puts the context somewhere the task is
+        not."""
+        r = blank_sample(long_chain(), rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, mask_full_prob=1.0)
+        np.testing.assert_array_equal(r.centre_mask, r.design_mask)
+
+    def test_the_margin_is_bounded_by_the_constant(self):
+        """One token per residue here, so the mask counts residues
+        directly: the bank cannot quietly grow to swallow a whole chain."""
+        from mol.design.blank import SPAN_CONTEXT_MARGIN
+
+        r = blank_sample(long_chain(n=400), rng(0), ONLY_FOLD,
+                         task_mode="generate", full_fold_design_rate=1.0,
+                         full_fold_span_min=5, full_fold_span_max=5,
+                         mask_full_prob=1.0)
+        self.assertEqual(int(r.design_mask.sum()), 5)
+        self.assertLessEqual(int(r.keep_mask.sum()), 5 + 2 * SPAN_CONTEXT_MARGIN)
+        self.assertGreater(int(r.keep_mask.sum()), 5)
+
+    def test_a_folding_sample_banks_nothing(self):
+        """A sample that designs nothing must crop exactly as the same
+        structure would in a fold-only run, or the two are not comparable."""
+        r = blank_sample(long_chain(), rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=0.0)
+        self.assertFalse(r.design_mask.any())
         self.assertIsNone(r.keep_mask)
         self.assertIsNone(r.centre_mask)
+
+    def test_generate_outranks_the_antibody_path_on_antibody_data(self):
+        """The discriminating case the `elif` creates, and the one that
+        cost xid 439: an ANTIBODY structure under `generate`. The old code
+        banked the Fv and centred on the CDRs because the data had them;
+        the span was designed elsewhere and arrived alone.
+
+        `TestFvCropMasks` above covers the antibody path itself, which this
+        branch must leave reachable and unchanged under `abselector`.
+        """
+        r = blank_sample(one_fab(), rng(0), ONLY_FOLD, task_mode="generate",
+                         full_fold_design_rate=1.0, full_fold_span_min=2,
+                         full_fold_span_max=3, mask_full_prob=1.0)
+        self.assertEqual(r.mode, "full_fold")
+        self.assertTrue(r.design_mask.any())
+        # centred on the span, NOT on the CDR groups
+        np.testing.assert_array_equal(r.centre_mask, r.design_mask)
+        self.assertTrue((r.design_mask <= r.keep_mask).all())
 
     # --- the rate -----------------------------------------------------------
 
@@ -1000,7 +1058,7 @@ class TestTheSpanIsWholeResiduesAndTrulyContiguous(unittest.TestCase):
     """
 
     def _span(self, system, seed, span_min=5, span_max=10):
-        from mol.design.blank import _design_span
+        from mol.design.task import _design_span
 
         array = system["atom_array"]
         keep = np.ones(len(array), dtype=bool)
@@ -1091,6 +1149,128 @@ class TestTheSpanIsWholeResiduesAndTrulyContiguous(unittest.TestCase):
         mask, note = self._span(system, 0, span_min=5, span_max=10)
         self.assertFalse(mask.any())
         self.assertIn("consecutive", note)
+
+
+def interface_pair(n=40):
+    """Chain B of `n` designable residues; chain A touches ONLY B's last one.
+
+    B is laid along x at 10 A per residue, so exactly one residue can be
+    within the 5 A contact cutoff of anything. A sits 3 A off the end. That
+    makes "the span is at the interface" a statement with one right answer
+    instead of a statistical one.
+    """
+    d = make_system([("B", i, "SER", 0) for i in range(1, n + 1)]
+                    + [("A", 1, "SER", 0), ("A", 2, "SER", 0)], [])
+    arr = d["atom_array"]
+    chains = np.asarray(arr.chain_id).astype(str)
+    seq = np.array([int(x) for x in np.asarray(arr.label_seq_id)])
+    arr.coord = np.zeros((len(chains), 3), dtype=np.float32)
+    on_b = chains == "B"
+    arr.coord[on_b, 0] = seq[on_b] * 10.0
+    arr.coord[~on_b, 0] = float(n) * 10.0
+    arr.coord[~on_b, 1] = 3.0
+    return d
+
+
+def _span_seq_ids(result, d):
+    """The seq_ids the span covers. `design_mask` is TOKEN-level, so it has
+    to be read through the tokens' centre atoms, not against the atoms."""
+    centres = [t.centre_atom_index for t in d["token_array"]]
+    seq = np.asarray(d["atom_array"].label_seq_id).astype(str)[centres]
+    return {int(x) for x in seq[result.design_mask] if x.isdigit()}
+
+
+# `mask_full_prob=1.0` so `design_mask` IS the span. At the default 0.5 the
+# blanker erases only part of the region half the time, and a test asking
+# where the span went would be reading the partial-masking draw instead.
+GEN = dict(task_mode="generate", full_fold_design_rate=1.0,
+           full_fold_span_min=3, full_fold_span_max=6, mask_full_prob=1.0)
+
+
+class TestTheInterfaceBias(unittest.TestCase):
+    """`interface_bias` is the probability the span must touch another chain.
+
+    It exists because an unbiased span is near-uniform over POSITIONS, which
+    on antibody-antigen data put only 11 of 30 designed regions within 5 A
+    of a partner chain. A run aimed at interface-conditioned refolding was
+    mostly rebuilding ordinary surface loops.
+    """
+
+    def test_at_one_the_span_always_reaches_the_contact(self):
+        for seed in range(25):
+            d = interface_pair()
+            r = blank_sample(d, rng(seed), ONLY_FOLD, interface_bias=1.0, **GEN)
+            self.assertIn(40, _span_seq_ids(r, d),
+                          f"seed {seed} designed away from the only contact")
+
+    def test_at_zero_the_span_is_free_to_go_anywhere(self):
+        reached = 0
+        for seed in range(25):
+            d = interface_pair()
+            r = blank_sample(d, rng(seed), ONLY_FOLD, interface_bias=0.0, **GEN)
+            reached += 40 in _span_seq_ids(r, d)
+        # 6 of 40 start positions touch residue 40, so a handful is expected
+        # and 25 of 25 would mean the knob is stuck on.
+        self.assertLess(reached, 20, "unbiased selection looks biased")
+
+    def test_the_note_says_which_happened(self):
+        d = interface_pair()
+        self.assertIn("at an interface", " ".join(
+            blank_sample(d, rng(0), ONLY_FOLD, interface_bias=1.0,
+                         **GEN).notes))
+        self.assertNotIn("at an interface", " ".join(
+            blank_sample(interface_pair(), rng(0), ONLY_FOLD,
+                         interface_bias=0.0, **GEN).notes))
+
+    def test_a_monomer_still_designs(self):
+        """Much of a general-PDB corpus has no partner chain at all. The
+        bias must fall back to the free draw, not refuse to design."""
+        for seed in range(10):
+            r = blank_sample(long_chain(), rng(seed), ONLY_FOLD,
+                             interface_bias=1.0, **GEN)
+            self.assertTrue(r.design_mask.any(), f"seed {seed} designed nothing")
+            self.assertNotIn("at an interface", " ".join(r.notes))
+
+    def test_the_bias_costs_exactly_one_draw(self):
+        """The replay guarantee: an extra draw shifts every seeded decision
+        after it. One draw, taken whenever the knob is on -- and NOT taken
+        when it is off, so an existing run still reproduces."""
+        def draws(bias):
+            counter = _CountingRng(rng(3))
+            blank_sample(interface_pair(), counter, ONLY_FOLD,
+                         interface_bias=bias, **GEN)
+            return counter.draws
+        self.assertEqual(draws(1.0), draws(0.0) + 1)
+        self.assertEqual(draws(0.5), draws(0.0) + 1)
+
+    def test_with_the_knob_off_geometry_does_not_matter(self):
+        """Proof the bias is inert at 0: moving the partner chain -- the
+        only thing `_interface_residues` reads -- changes nothing."""
+        near = interface_pair()
+        far = interface_pair()
+        chains = np.asarray(far["atom_array"].chain_id).astype(str)
+        far["atom_array"].coord[chains == "A", 1] = 500.0
+        a = blank_sample(near, rng(5), ONLY_FOLD, interface_bias=0.0, **GEN)
+        b = blank_sample(far, rng(5), ONLY_FOLD, interface_bias=0.0, **GEN)
+        np.testing.assert_array_equal(a.design_mask, b.design_mask)
+
+    def test_a_chain_the_blanker_dropped_is_not_a_partner(self):
+        """By the time the span is drawn the blanker has already dropped the
+        chains outside the design system. Marking a residue against one of
+        those would put the span at an interface the model never sees."""
+        from mol.design.task import _interface_residues
+        d = interface_pair()
+        arr = d["atom_array"]
+        chains = np.asarray(arr.chain_id).astype(str)
+        seq = np.asarray(arr.label_seq_id).astype(str)
+        keys = np.array([f"{c}:{s_}" for c, s_ in zip(chains, seq)], dtype=object)
+        pool = chains == "B"
+        everything = np.ones(len(chains), dtype=bool)
+        self.assertEqual(_interface_residues(arr, pool, everything, keys, 5.0),
+                         {"B:40"})
+        # the same geometry, with chain A no longer part of the sample
+        self.assertEqual(
+            _interface_residues(arr, pool, pool, keys, 5.0), set())
 
 
 if __name__ == "__main__":

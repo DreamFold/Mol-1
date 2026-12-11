@@ -2272,7 +2272,7 @@ and that is the single most important case here.
 
 ```bash
 # before submitting, against the exact spec you are about to submit
-python -m mol.design.audit --spec config/train/sft.yaml -n 500
+python -m mol.design.audit --spec config/train/generator.yaml -n 500
 #   --dataset-dir /mnt/shared_storage/.cache/mol1/design_demo   # fast loop
 ```
 
@@ -2320,7 +2320,7 @@ trimmed** -- against the 102/sample Task 4f measured and built its whole
 crop strategy around.
 
 The cause: `data.design.fv_spans_path` is `""` in `mol/config/data.py` and
-`config/train/sft.yaml` never sets it, and the loader's own docstring says
+`config/train/generator.yaml` never sets it, and the loader's own docstring says
 *"Empty when no path is configured, which disables the trim."* So
 `crop_to_fv: True` has been inert in **every job launched from the shipped
 spec**: the constant domain was never dropped, and the budget Task 4f
@@ -2334,7 +2334,7 @@ The table it wants exists and this plan already records it --
 |---|---|---|
 | mean residues trimmed per sample | **0** | **154.6** |
 
-*Not changed in `config/train/sft.yaml`.* It materially changes what every
+*Not changed in `config/train/generator.yaml`.* It materially changes what every
 design run crops and Task 12's A/B is next, so it is the user's call, not a
 silent fix. One line when wanted:
 

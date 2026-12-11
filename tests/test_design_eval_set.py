@@ -269,7 +269,7 @@ class TestEvalAtAndCost(unittest.TestCase):
         pass through and the parser would then read as one step."""
         import yaml
 
-        spec = yaml.safe_load((REPO / "config" / "train" / "sft.yaml").read_text())
+        spec = yaml.safe_load((REPO / "config" / "train" / "generator.yaml").read_text())
         self.assertNotIn("eval_first", spec["flags"])
         self.assertIsInstance(spec["flags"]["eval_at"], list)
         self.assertTrue(all(isinstance(s, int) for s in spec["flags"]["eval_at"]))

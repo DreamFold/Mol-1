@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[2]
 
-DEFAULT_SPEC = REPO / "config" / "train" / "sft.yaml"
+DEFAULT_SPEC = REPO / "config" / "train" / "generator.yaml"
 
 # Flags whose config default is a list.
 LIST_FLAGS: tuple[str, ...] = (
@@ -132,6 +132,52 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     # The epitope schedule must be a distribution. numpy raises
     # "probabilities do not sum to 1" inside a dataloader worker otherwise,
     # which surfaces as an opaque worker crash minutes into a run.
+    # `generate` pins the schedule, so the loop_* shares a run asks for are
+    # not the ones it gets. Warned at submit because the recorded config
+    # keeps the values it was given: without this the only evidence is a
+    # worker log line nobody reads until something looks wrong.
+    # Ask the task what it pins -- `mol.design.task` decides, this only
+    # reports. A second copy of the pin values here is how they drift.
+    from mol.design.task import task_for
+
+    task = task_for({"task_mode": flags.get("data.design.task_mode",
+                                            "abselector")})
+    if task.schedule_shares() is not None:
+        pinned = {k: flags[k] for k in ("data.design.loop_fold",
+                                        "data.design.loop_design")
+                  if k in flags and float(flags[k] or 0.0)}
+        if pinned:
+            logger.warning(
+                "data.design.task_mode='generate' pins "
+                "data.design.full_fold=1.0, so %s will be ignored. The "
+                "generate path designs a random span and never a CDR "
+                "window; use task_mode='abselector' for the CDR tasks.",
+                pinned)
+        # The second generate pin. Stated at submit because it changes what
+        # EVERY sample is cropped from, including the plain-folding share,
+        # and the recorded config will still read `True`.
+        if str(flags.get("data.design.crop_spatial_only", "true")
+               ).lower() not in ("false", "0"):
+            logger.warning(
+                "data.design.task_mode='generate' pins "
+                "data.design.crop_spatial_only=False, so the crop method "
+                "mix is base Mol-1's. The flag bars ContiguousCropping "
+                "outright, which is too blunt here: a generate task mask is "
+                "ONE contiguous run on one chain, which that method can "
+                "honour. A sample whose mask is not -- and only that sample "
+                "-- is moved to SpatialCropping by the cropper itself.")
+        # The third generate pin.
+        mode = str(flags.get("data.design.crop_mode", "paratope"))
+        if task.crop_mode(mode) != mode:
+            logger.warning(
+                "data.design.task_mode='generate' pins "
+                "data.design.crop_mode='span' (config says %r). "
+                "paratope/epitope name parts of a Fab. The epitope marks in "
+                "particular are scattered contact residues on the partner "
+                "chain, and forcing them into the crop makes the task mask "
+                "discontiguous -- measured as 41 of 78 task tokens kept.",
+                mode)
+
     names = ("data.design.specify_binding", "data.design.specify_not_binding",
              "data.design.specify_binding_not_binding",
              "data.design.specify_none")
@@ -276,6 +322,96 @@ def check_checkpoint_exists(flags: dict[str, Any]) -> None:
             f"ask for an untrained model with --set load_checkpoint_path=")
 
 
+#: The biotite version each prepared corpus's bioassembly pickles were
+#: written with. Measured, not assumed: eight pickles from every directory
+#: were unpickled under both 1.6.0 and 1.7.1, and each corpus loads cleanly
+#: under exactly one of them and fails on 100% of files under the other.
+#:
+#: A biotite `BondList` does not survive a version change in EITHER
+#: direction. 1.7.1 pickles carry a `_from_state` reconstructor that 1.6.0
+#: has no attribute for (`AttributeError`); 1.6.0 pickles replay a
+#: `__new__` signature that 1.7.1 widened (`TypeError: BondList.__new__()
+#: missing 1 required positional argument: 'atom_count'`). So the two
+#: corpora here are mutually exclusive, and a run that mixes them cannot be
+#: made to work by choosing a pin -- it needs one of them rebuilt.
+#:
+#: This is worth a submit-time check rather than a line in a doc because of
+#: how the failure presents: `dataset.py` retries a failed sample ten times
+#: and then raises `UnboundLocalError: cannot access local variable 'data'`,
+#: which names neither pickle nor biotite. Run 423 burned 37 minutes and
+#: 6,738 tracebacks reaching 0 training steps on exactly this.
+#:
+#: Datasets absent from this table get no opinion -- the three stock
+#: MOL_ROOT-rooted corpora have no data on this cluster, so there was
+#: nothing to measure and guessing would be worse than staying quiet.
+PICKLE_BIOTITE: dict[str, str] = {
+    "protenix": "1.6.0",
+    "protenix_recentPDB": "1.6.0",
+    "protenix_posebusters": "1.6.0",
+    "design_train": "1.7.1",
+    "design_eval": "1.7.1",
+    # A prepared LOCAL directory, deliberately not declared in
+    # mol/config/data.py -- the notebook reads it by path. It is here
+    # because `mol.design.audit.check_pickles_readable` still has to name
+    # its version, and the typo guard in the tests allows exactly this one.
+    "design_demo": "1.7.1",
+    "design_overfit": "1.7.1",   # reads design_train/bioassembly
+    "pharma_targets": "1.7.1",
+}
+
+#: What the workers get when `job.pip` carries no biotite pin. Stated by
+#: `config/train/generator.yaml` ("Worker nodes run the image's 1.6.0") and
+#: matched by the cluster interpreter at /home/ray/anaconda3.
+IMAGE_BIOTITE = "1.6.0"
+
+
+def check_biotite_pin(flags: dict[str, Any], job: dict[str, Any]) -> None:
+    """Refuse a run whose datasets cannot be read by the biotite it installs.
+
+    Reads the pin out of `job.pip` and compares it against `PICKLE_BIOTITE`
+    for every dataset the run touches. Only the submitter calls this: by the
+    time a worker runs, the pin has already been installed, and re-reading
+    the YAML there would re-raise on a run whose pin was overridden at
+    submit with `--pip`.
+    """
+    names = []
+    for key in ("data.train_sets", "data.test_sets"):
+        value = flags.get(key) or []
+        names += [value] if isinstance(value, str) else list(value)
+
+    wanted: dict[str, list[str]] = {}
+    for name in names:
+        version = PICKLE_BIOTITE.get(str(name))
+        if version:
+            wanted.setdefault(version, []).append(str(name))
+    if not wanted:
+        return
+
+    if len(wanted) > 1:
+        detail = "; ".join(f"{v} for {', '.join(sorted(n))}"
+                           for v, n in sorted(wanted.items()))
+        raise LaunchConfigError(
+            f"these datasets need different biotite versions to unpickle -- "
+            f"{detail}. No pin satisfies both; re-prepare one corpus under "
+            f"the other's version, or run them as two jobs.")
+
+    need, used_by = next(iter(wanted.items()))
+    pins = [str(entry) for entry in (job.get("pip") or [])
+            if str(entry).replace(" ", "").startswith("biotite==")]
+    have = pins[-1].split("==", 1)[1].strip() if pins else IMAGE_BIOTITE
+    if have == need:
+        return
+
+    fix = ("--no-pip" if need == IMAGE_BIOTITE and len(pins) == 1
+           else f"--pip biotite=={need}")
+    raise LaunchConfigError(
+        f"{', '.join(sorted(used_by))} was written with biotite {need}, but "
+        f"this job installs {have} "
+        f"({'job.pip in the spec' if pins else 'no pin -- the image default'})"
+        f". Every sample would fail to unpickle and the dataset would raise "
+        f"UnboundLocalError after ten retries. Pass {fix}.")
+
+
 def resolve_resume(flags: dict[str, Any]) -> Optional[Path]:
     """
     The latest checkpoint of this run, if it has one.
@@ -320,12 +456,24 @@ def run_label(spec: RunSpec) -> str:
 
 
 def run(spec: RunSpec, argv: list[str], storage_path: Optional[str] = None,
-        max_failures: int = 0) -> Any:
+        max_failures: int = 0, retry_oom: bool = False) -> Any:
     """
     Hand `train_fn` to Ray Train. ``num_workers == 0`` is its local mode.
+
+    `retry_oom=False` makes an out-of-memory failure end the run instead of
+    spending a retry on an attempt that fails identically -- see
+    `dfutils.launch.raytrain`. It only bites when `max_failures > 0`; at the
+    default of 0 nothing is retried anyway.
     """
     from ray.train import FailureConfig, RunConfig, ScalingConfig
     from ray.train.torch import TorchTrainer
+
+    # BEFORE TorchTrainer is constructed: the trainer resolves its failure
+    # policy at construction, so a patch applied afterwards is ignored.
+    if not retry_oom and max_failures != 0:
+        from dfutils.launch.raytrain import install_no_retry_on_oom
+
+        install_no_retry_on_oom()
 
     config = build_config(spec, argv)
     scaling = ScalingConfig(
@@ -365,6 +513,13 @@ def build_spec(args: argparse.Namespace) -> tuple[RunSpec, list[str]]:
         overrides.append({"gpus_per_worker": args.gpus_per_worker})
     if args.run_name:
         overrides.append({"flags": {"run_name": args.run_name}})
+    # `getattr`, because `--pip` lives on submit_sft.py's parser and not in
+    # `add_common_args`: the worker-side entrypoint never reads `job.pip`,
+    # since by the time it runs the packages are already installed. `[]`
+    # from `--no-pip` is meaningful and must not be confused with `None`.
+    pip = getattr(args, "pip", None)
+    if pip is not None:
+        overrides.append({"job": {"pip": list(pip)}})
 
     # Resolved against the merged flags/env, so `--set` still decides and
     # the default only fills a gap. Re-merged rather than mutated: RunSpec is
@@ -405,6 +560,9 @@ def main(argv_in: Optional[list[str]] = None) -> int:
                         help="Ray Train run storage; shared path on multi-node")
     parser.add_argument("--max-failures", type=int, default=0,
                         help="worker-group restarts on failure or preemption")
+    parser.add_argument("--retry-oom", action="store_true",
+                        help="let an OOM spend a retry like any other error "
+                             "(default: an OOM ends the run)")
     args = parser.parse_args(argv_in)
     # The same format mol/runner/train.py:802 uses. basicConfig is a no-op
     # once the root logger has handlers, so under --num-workers 0 -- where
@@ -434,7 +592,8 @@ def main(argv_in: Optional[list[str]] = None) -> int:
         return 0
 
     run(spec, argv, storage_path=args.storage_path,
-        max_failures=args.max_failures)
+        max_failures=args.max_failures,
+        retry_oom=getattr(args, "retry_oom", False))
     return 0
 
 

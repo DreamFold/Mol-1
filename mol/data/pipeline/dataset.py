@@ -121,6 +121,9 @@ class BaseSingleDataset(Dataset):
         self.seed = kwargs.get("seed", 42)
         self.epoch = 0
         self._design_schedule = None
+        #: The generate pin below announces itself ONCE per dataset,
+        #: not once per sample -- it is read on every __getitem__.
+        self._crop_mode_announced = False
         self._fv_spans = None
 
         self.msa_featurizer = msa_featurizer
@@ -220,10 +223,9 @@ class BaseSingleDataset(Dataset):
         if self.design_schedule is not None:
             from mol.design.cdr import DESIGN_ROLE_COLUMN
 
-            task_mode = str((self.design_configs or {}).get(
-                "task_mode", "abselector") or "abselector")
+            task = self.design_task
             if DESIGN_ROLE_COLUMN not in indices_list.columns:
-                if task_mode != "generate":
+                if task.needs_design_roles:
                     raise ValueError(
                         f"design is enabled but {self.indices_fpath} has no "
                         f"{DESIGN_ROLE_COLUMN!r} column. Re-run "
@@ -233,10 +235,11 @@ class BaseSingleDataset(Dataset):
                         "(data.design.task_mode='generate' does not need the "
                         "column -- it designs a random span instead.)")
                 logger.info(
-                    "[%s] no %r column and task_mode='generate': keeping all "
-                    "%d rows. Every row is a design candidate because there "
+                    "[%s] no %r column and task_mode=%r: keeping all %d "
+                    "rows. Every row is a design candidate because there "
                     "are no CDRs to centre the crop on.",
-                    self.name, DESIGN_ROLE_COLUMN, len(indices_list))
+                    self.name, DESIGN_ROLE_COLUMN, task.name,
+                    len(indices_list))
             else:
                 valid_mask = indices_list[DESIGN_ROLE_COLUMN] == "antibody"
                 indices_list = indices_list[valid_mask]
@@ -407,18 +410,111 @@ class BaseSingleDataset(Dataset):
         return self._fv_spans
 
     @property
+    def design_task(self):
+        """The task this dataset's `task_mode` asks for, or None.
+
+        Every per-mode decision below goes through it -- see
+        `mol.design.task`. Built fresh each read because it is a handful of
+        attributes; the SCHEDULE it feeds is the thing that is cached.
+        """
+        from mol.design.task import task_for
+
+        cfg = self.design_configs
+        if cfg is None or not cfg.get("enable", False):
+            return None
+        return task_for(cfg)
+
+    @property
     def design_schedule(self):
-        """The task schedule, built once. None when design is off."""
+        """The task schedule, built once. None when design is off.
+
+        UNDER ``generate`` THE SCHEDULE IS NOT CONFIGURABLE.
+        ----------------------------------------------------
+        ``loop_fold`` and ``loop_design`` both name a CDR window, and the
+        generate path exists precisely for corpora that have none. Drawing
+        either one there produces a plain-folding sample, so a schedule with
+        ``full_fold`` below 1.0 silently throws away that share of the
+        design signal -- and ``full_fold=0.0``, which is what the shipped
+        antibody recipe sets, makes ``task_mode=generate`` do nothing at all
+        while reading as if it had turned generation on.
+
+        So the mode is pinned rather than validated: the three knobs are
+        ignored with a warning instead of being a combination you can get
+        wrong. The draw still happens in `blank_sample`, so the RNG stream
+        is unchanged and a run stays replayable against `abselector`.
+        """
         cfg = self.design_configs
         if cfg is None or not cfg.get("enable", False):
             return None
         if self._design_schedule is None:
             from dfutils.sampling import TaskSchedule
 
-            self._design_schedule = TaskSchedule(
-                {m: float(cfg[m]) for m in ("full_fold", "loop_fold", "loop_design")}
-            )
+            modes = ("full_fold", "loop_fold", "loop_design")
+            weights = self.design_task.schedule_shares()
+            if weights is None:
+                weights = {m: float(cfg[m]) for m in modes}
+            else:
+                ignored = {m: float(cfg[m]) for m in modes
+                           if float(cfg.get(m, 0.0)) and not weights.get(m)}
+                if ignored:
+                    logger.warning(
+                        "[%s] task_mode=%r pins %s; ignoring %s. Those name "
+                        "a CDR window, which this task does not use.",
+                        self.name, self.design_task.name,
+                        " ".join(f"{m}={v}" for m, v in weights.items()),
+                        ignored)
+            self._design_schedule = TaskSchedule(weights)
         return self._design_schedule
+
+    @property
+    def crop_spatial_only(self) -> bool:
+        """Should this dataset's crop refuse ``ContiguousCropping``?
+
+        Read straight from the config. The per-task opinion about it is NOT
+        here any more -- `mol.design.cropper.GenerateCropper` pins it off,
+        because that is the class that has to live with the consequence.
+        """
+        cfg = self.design_configs
+        if cfg is None or not cfg.get("enable", False):
+            return False
+        return bool(cfg.get("crop_spatial_only", True))
+
+    @property
+    def cropper_cls(self) -> type:
+        """Which cropper this dataset plugs in.
+
+        One place decides, and it decides by `task_mode`. With design off
+        it is the vendor `CropData`, so a plain folding run is not touched
+        by any design-side crop behaviour.
+        """
+        from mol.design.cropper import cropper_for
+
+        cfg = self.design_configs
+        if cfg is None or not cfg.get("enable", False):
+            return CropData
+        return cropper_for(
+            str(cfg.get("task_mode", "abselector") or "abselector"))
+
+    @property
+    def design_crop_mode(self) -> str:
+        """Which tokens the crop is told the task is about.
+
+        The per-mode opinion lives on the task -- `GenerateTask` returns
+        `span` whatever the config says, because the rest of the ladder is
+        antibody vocabulary. See `mol.design.task.GenerateTask.crop_mode`.
+        """
+        task = self.design_task
+        if task is None:
+            return "none"
+        wanted = str((self.design_configs or {}).get("crop_mode", "paratope")
+                     or "paratope")
+        mode = task.crop_mode(wanted)
+        if mode != wanted and not self._crop_mode_announced:
+            self._crop_mode_announced = True
+            logger.warning("[%s] task_mode=%r pins design.crop_mode=%r "
+                           "(config says %r).", self.name, task.name, mode,
+                           wanted)
+        return mode
 
     def __getitem__(self, idx: int):
         """
@@ -672,11 +768,17 @@ class BaseSingleDataset(Dataset):
             #                       changes what every design run crops and
             #                       that has to be an explicit A/B rather
             #                       than a silent one.
-            mode = str(self.design_configs.get("crop_mode", "paratope"))
-            if mode not in ("paratope", "paratope+epitope", "loops", "none"):
+            #   span     -- the design region plus the context the blanker
+            #               banked for it, centred on the design region.
+            #               Generate's name for the same SHAPE as
+            #               `paratope`, and pinned there -- see
+            #               `design_crop_mode`.
+            mode = self.design_crop_mode
+            if mode not in ("paratope", "paratope+epitope", "loops", "none",
+                            "span"):
                 raise ValueError(
                     f"design.crop_mode must be paratope|paratope+epitope|"
-                    f"loops|none, got {mode!r}")
+                    f"loops|none|span, got {mode!r}")
             if mode == "none":
                 task_token_mask = centre_token_mask = None
             elif mode == "loops":
@@ -702,9 +804,8 @@ class BaseSingleDataset(Dataset):
             bioassembly_dict=bioassembly_dict,
             task_token_mask=task_token_mask,
             centre_token_mask=centre_token_mask,
-            spatial_only=(self.design_schedule is not None
-                          and bool(self.design_configs.get(
-                              "crop_spatial_only", True))),
+            spatial_only=self.crop_spatial_only,
+            cropper_cls=self.cropper_cls,
             # The SAME derivation the blanker uses, with a different salt.
             # Same salt would couple the two: the crop would move whenever
             # the task did, and a seed that drew `loop_design` would always
@@ -800,6 +901,7 @@ class BaseSingleDataset(Dataset):
         task_token_mask: Optional[np.ndarray] = None,
         centre_token_mask: Optional[np.ndarray] = None,
         spatial_only: bool = False,
+        cropper_cls: Optional[type] = None,
         seed: Optional[int] = None,
     ) -> tuple[str, TokenArray, AtomArray, dict[str, Any], dict[str, Any]]:
         """
@@ -823,6 +925,7 @@ class BaseSingleDataset(Dataset):
             task_token_mask=task_token_mask,
             centre_token_mask=centre_token_mask,
             spatial_only=spatial_only,
+            cropper_cls=cropper_cls or CropData,
             seed=seed,
         )
 

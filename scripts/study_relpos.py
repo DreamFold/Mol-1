@@ -127,7 +127,7 @@ def analyse(feat, design_mask):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--spec", default="config/train/sft.yaml")
+    p.add_argument("--spec", default="config/train/generator.yaml")
     p.add_argument("--set", action="append", default=[])
     p.add_argument("-n", "--num-samples", type=int, default=60)
     p.add_argument("--dataset", default="")

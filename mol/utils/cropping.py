@@ -744,7 +744,31 @@ class CropData(object):
             if spatial and sum(w for _, w in spatial) > 0:
                 methods = [m for m, _ in spatial]
                 weights = [w for _, w in spatial]
-        return self.rng.choices(methods, k=1, weights=weights)[0]
+        # The draw happens FIRST and unconditionally, so a subclass that
+        # overrides the hook cannot change how much randomness a sample
+        # consumes -- only which method it ends up with.
+        return self.prefer_method(
+            self.rng.choices(methods, k=1, weights=weights)[0])
+
+    def prefer_method(self, method: str) -> str:
+        """Hook: last word on the crop method. Identity for the base class.
+
+        A subclass overrides it when the drawn method cannot serve the
+        sample -- see `mol.design.cropper.DesignCropper`.
+        """
+        return method
+
+    def refine_selection(self, selected: torch.Tensor, chain_id: torch.Tensor,
+                         resolved: np.ndarray,
+                         uid: Optional[np.ndarray] = None) -> torch.Tensor:
+        """Hook: last word on which tokens the crop keeps. Identity here.
+
+        Runs after the method has chosen and before the task-token
+        guarantee is asserted, so a subclass that narrows the selection is
+        held to the same promise as the method it is correcting.
+        """
+        return selected
+
 
     def get_token_dist_mat(self, token_indices_in_ref: np.ndarray) -> np.ndarray:
         """
@@ -960,6 +984,14 @@ class CropData(object):
                     self.token_array.get_annotation("centre_atom_index")],
                 generator=self.generator,
             )
+        # BEFORE the guarantee below, so a subclass that narrows the
+        # selection is caught by the existing assertion rather than by the
+        # model discovering it 2,000 steps later.
+        selected_token_indices = self.refine_selection(
+            selected_token_indices, chain_id,
+            np.asarray(token_dist_mask_1d).astype(bool),
+            np.asarray(ref_space_uid_token))
+
         # The guarantee, asserted rather than hoped for: a task token that
         # went in must come out. Silently losing them is the failure this
         # whole change exists to remove, and it reads as a model that will
