@@ -860,12 +860,42 @@ class TestGenerateModeCropSurvival(unittest.TestCase):
         self.assertIn("design_evicted_by_crop", a.violations)
         self.assertNotIn("crop_keeps_blanked_tokens", a.violations)
 
-    def test_a_guaranteeing_crop_mode_reports_it_as_a_broken_promise(self):
+    def test_the_configured_guarantee_does_not_apply_under_generate(self):
+        """`generate` PINS `crop_mode=span`, so the config's
+        `paratope` is not what ran and its blanked-token guarantee is not
+        in force. This test used to assert the opposite -- it read the raw
+        config, as the auditor did -- and the same raw read made
+        `crop_keeps_epitope` fire on 5 of 150 healthy generate samples.
+        A span crop makes NO promise, so a fully evicted span is reported
+        as an eviction, exactly as under `crop_mode=none`."""
         a = audit_of([obs("full_fold", blanked=12, window=20, design_post=0,
                           context=None)] * 30,
                      **self.GEN)
+        self.assertIn("design_evicted_by_crop", a.violations)
+        self.assertNotIn("crop_keeps_blanked_tokens", a.violations)
+
+    def test_an_epitope_dropped_by_a_span_crop_is_not_a_violation(self):
+        """The 5-in-150 false alarm, pinned. A `span` crop centres on the
+        span and its own-chain margin, so a mark on a PARTNER chain is
+        dropped by design."""
+        a = audit_of([obs("full_fold", blanked=12, window=20, n_binding=10,
+                          binding_post=0, task="specify_binding")] * 30,
+                     **{**self.GEN, "crop_mode": "paratope+epitope"})
+        self.assertNotIn("crop_keeps_epitope", a.violations)
+
+    def test_abselector_still_reports_the_broken_promise(self):
+        """The original intent of the test above, kept where it is TRUE:
+        under `abselector` the configured mode is the one that ran."""
+        a = audit_of([obs("loop_design", blanked=12, window=20, design_post=0,
+                          context=None)] * 30)
         self.assertIn("crop_keeps_blanked_tokens", a.violations)
         self.assertNotIn("design_evicted_by_crop", a.violations)
+
+    def test_abselector_still_reports_a_dropped_epitope(self):
+        a = audit_of([obs("loop_design", n_binding=10, binding_post=0,
+                          task="specify_binding")] * 30,
+                     **{**CONFIG, "crop_mode": "paratope+epitope"})
+        self.assertIn("crop_keeps_epitope", a.violations)
 
     def test_a_surviving_span_is_neither(self):
         a = audit_of([obs("full_fold", blanked=12, window=20)] * 30,

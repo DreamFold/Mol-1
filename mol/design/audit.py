@@ -223,6 +223,33 @@ class DesignAudit:
 
         return task_for(self.cfg).name == "generate"
 
+    @property
+    def _crop_mode(self) -> str:
+        """The crop mode the PIPELINE RAN, not the one the config asked for.
+
+        `task_mode=generate` pins `crop_mode='span'` (`DesignTask.crop_mode`)
+        and `dataset.design_crop_mode` resolves it the same way, announcing
+        the pin in the log. Reading the raw config here audited a promise the
+        run never made, in three separate places:
+
+        * `crop_keeps_epitope` fired on 5 of 150 healthy generate samples --
+          a `span` crop centres on the span plus its own-chain margin, so an
+          epitope mark on a partner chain is dropped BY DESIGN.
+        * the config's `paratope+epitope` is in `GUARANTEEING_CROP_MODES`,
+          so a span crop was held to a blanked-token guarantee `span` does
+          not give (`crop_keeps_blanked_tokens`, `banked_set_exceeds_the_crop`).
+        * that same membership SUPPRESSED `design_evicted_by_crop`, which is
+          the check that actually applies to a non-guaranteeing mode -- so
+          the one real eviction signal under generate was switched off.
+
+        Resolving through the task is what `_generate` already does for the
+        mode shares; this is the same fix for the crop mode.
+        """
+        from mol.design.task import task_for
+
+        return task_for(self.cfg).crop_mode(
+            str(self.cfg.get("crop_mode", "paratope")))
+
     # -- accumulation ------------------------------------------------------
     def observe(self, obs: Optional[Mapping[str, Any]]) -> None:
         if not obs:
@@ -292,7 +319,7 @@ class DesignAudit:
     def _check_invariants(self, obs: Mapping[str, Any]) -> None:
         """Per-sample promises. One violation is a bug, not a fluctuation."""
         cfg = self.cfg
-        crop_mode = str(cfg.get("crop_mode", "paratope"))
+        crop_mode = self._crop_mode
 
         if not cfg.get("crop_to_fv", False) and obs["trimmed_residues"]:
             self._flag("crop_to_fv",
@@ -463,7 +490,7 @@ class DesignAudit:
             out["epitope_never_survives_the_crop"] = (
                 f"{t.count('binding.marked')} samples carried an epitope "
                 f"mark and none reached the loss. crop_mode is "
-                f"{cfg.get('crop_mode')!r}; paratope+epitope is what "
+                f"{self._crop_mode!r}; paratope+epitope is what "
                 f"guarantees it")
         return out
 
