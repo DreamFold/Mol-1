@@ -1275,3 +1275,141 @@ class TestTheInterfaceBias(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def modified_chain(n=40, chain="B", modified=(10, 11, 12), name="MLY"):
+    """One protein chain in which a few residues are MODIFIED amino acids.
+
+    The real tokenizer splits a non-standard residue ONE TOKEN PER ATOM,
+    because it has no canonical atom layout to tokenise as a unit. That is
+    the property both fixes turn on, so the fixture reproduces it rather
+    than faking a single fat token: `centre_atom_mask` and
+    `distogram_rep_atom_mask` then mark EVERY atom of that residue, one per
+    token, which is what `parser.py:837` asserts on real data.
+    """
+    residues = [(chain, i, name if i in modified else "SER", 0)
+                for i in range(1, n + 1)]
+    system = make_system(residues, [])
+    array = system["atom_array"]
+    seqs = np.asarray(array.label_seq_id).astype(str)
+    names = np.asarray(array.res_name).astype(str)
+    rep = np.asarray(array.distogram_rep_atom_mask).copy()
+
+    tokens = []
+    for token in system["token_array"]:
+        idx = list(token.atom_indices)
+        if names[idx[0]] != name:
+            tokens.append(token)
+            continue
+        for offset, atom in enumerate(idx):          # one token per atom
+            piece = Token(STD_RESIDUES.get(name, 20))
+            piece.atom_indices = [atom]
+            piece.atom_names = [token.atom_names[offset]]
+            piece.centre_atom_index = atom
+            tokens.append(piece)
+        rep[idx] = 1                                 # one rep per atom-token
+    array.set_annotation("distogram_rep_atom_mask", rep)
+    system["token_array"] = TokenArray(tokens)
+    return system
+
+
+class TestModifiedResiduesAreNotDesignable(unittest.TestCase):
+    """xid 449: 384 tokens, 378 distogram representatives, dead at step 656.
+
+    A modified amino acid -- MLY, KCX, SEP, ORN, PHI, SAR, CSO -- is
+    `mol_type == "protein"`, is fully resolved, and passes every filter
+    `_design_span` had. It is also tokenised one token per ATOM and carries
+    no codeword. Measured on ~2% of protenix samples; `design_train` never
+    showed it because CDR residues are canonical.
+    """
+
+    def _span(self, system, seed):
+        from mol.design.task import _design_span
+
+        array = system["atom_array"]
+        keep = np.ones(len(array), dtype=bool)
+        return _design_span(rng(seed), array, keep, 5, 10)
+
+    def test_a_modified_residue_is_never_inside_a_span(self):
+        for seed in range(40):
+            system = modified_chain()
+            mask, _ = self._span(system, seed)
+            if not mask.any():
+                continue
+            names = np.asarray(system["atom_array"].res_name).astype(str)
+            self.assertNotIn("MLY", set(names[mask]),
+                             f"seed {seed} designed a modified residue")
+
+    def test_the_span_still_forms_around_them(self):
+        """The filter must not make the chain undesignable -- it has to keep
+        picking spans out of the canonical stretches on either side."""
+        drawn = sum(1 for seed in range(40)
+                    if self._span(modified_chain(), seed)[0].any())
+        self.assertGreater(drawn, 30, f"only {drawn}/40 seeds designed at all")
+
+    def test_an_all_modified_chain_designs_nothing_rather_than_crashing(self):
+        system = modified_chain(n=12, modified=tuple(range(1, 13)))
+        mask, note = self._span(system, 0)
+        self.assertFalse(mask.any())
+        self.assertIn("no designable protein residue", note)
+
+    def test_every_token_keeps_exactly_one_representative(self):
+        """The crash itself. The CDR path does NOT filter modified residues,
+        so the per-token relocation in `blank_sample` is what holds here."""
+        system = modified_chain(n=20, modified=(5, 6, 7))
+        array = system["atom_array"]
+        groups = np.asarray(array.get_annotation(GROUP_ANNOTATION)).copy()
+        seqs = np.asarray(array.label_seq_id).astype(str)
+        groups[np.isin(seqs, ["4", "5", "6", "7", "8"])] = 1
+        array.set_annotation(GROUP_ANNOTATION, groups)
+        system[INSTANCES_KEY] = [{"antibody": ["B"], "antigen": []}]
+
+        blank_sample(system, rng(0), ONLY_DESIGN,
+                     loop_design_rate=1.0, mask_full_prob=1.0)
+
+        out = system["atom_array"]
+        rep = np.asarray(out.distogram_rep_atom_mask).astype(bool)
+        counts = [int(rep[np.asarray(t.atom_indices)].sum())
+                  for t in system["token_array"]]
+        self.assertEqual(set(counts), {1},
+                         f"tokens with !=1 representative: "
+                         f"{[c for c in counts if c != 1]}")
+
+    def test_the_total_matches_the_centre_atom_count(self):
+        """`parser.py:837`'s invariant, re-checked after blanking: exactly
+        one representative per token is the same as one per centre atom."""
+        system = modified_chain(n=20, modified=(5, 6, 7))
+        array = system["atom_array"]
+        groups = np.asarray(array.get_annotation(GROUP_ANNOTATION)).copy()
+        seqs = np.asarray(array.label_seq_id).astype(str)
+        groups[np.isin(seqs, ["4", "5", "6", "7", "8"])] = 1
+        array.set_annotation(GROUP_ANNOTATION, groups)
+        system[INSTANCES_KEY] = [{"antibody": ["B"], "antigen": []}]
+
+        blank_sample(system, rng(0), ONLY_DESIGN,
+                     loop_design_rate=1.0, mask_full_prob=1.0)
+
+        out = system["atom_array"]
+        rep = int(np.asarray(out.distogram_rep_atom_mask).astype(bool).sum())
+        self.assertEqual(rep, len(system["token_array"]))
+
+    def test_a_canonical_residue_still_puts_it_on_CA(self):
+        """The standard path must be value-for-value what it was: the centre
+        atom of a standard residue IS its CA."""
+        system = modified_chain(n=20, modified=())
+        array = system["atom_array"]
+        groups = np.asarray(array.get_annotation(GROUP_ANNOTATION)).copy()
+        seqs = np.asarray(array.label_seq_id).astype(str)
+        groups[np.isin(seqs, ["4", "5", "6"])] = 1
+        array.set_annotation(GROUP_ANNOTATION, groups)
+        system[INSTANCES_KEY] = [{"antibody": ["B"], "antigen": []}]
+
+        result = blank_sample(system, rng(0), ONLY_DESIGN,
+                              loop_design_rate=1.0, mask_full_prob=1.0)
+        out = system["atom_array"]
+        rep = np.asarray(out.distogram_rep_atom_mask).astype(bool)
+        names = np.asarray(out.atom_name).astype(str)
+        for token, designed in zip(system["token_array"], result.design_mask):
+            if designed:
+                self.assertEqual(names[np.asarray(token.atom_indices)[
+                    rep[np.asarray(token.atom_indices)]]][0], "CA")

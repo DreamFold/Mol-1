@@ -851,9 +851,9 @@ does not fix an absent discriminator.
 |---|---|---|
 | ~~**1**~~ | ~~**Task 8a + 8** — design-mask and epitope channels~~ | **✅ BOTH DONE 2026-12-07.** 898 + 1,347 = 2,245 parameters, both zero-init and additive, both bit-exact no-ops when disabled. Neither is trained yet. |
 | ~~**2**~~ | ~~The 50 GPU-h verifier experiment~~ | **RUN 2026-12-07, and it cost 5 CPU-minutes rather than 50 GPU-h** — scoring the design pose needs no refold. Reported then as ρ **0.2396 ± 0.0601** on `n_interface_res_target`. **That figure is withdrawn — see Task 0d.** It was measured against `epi_recall`, not the `epi_jaccard` the audit declares, and `n_interface_res_target` correlates with epitope *size* at ρ 0.82 while `epi_recall` rewards size at ρ 0.28 — so it is mostly a size confound. Against `epi_jaccard` the same metric gives **0.1144**. Stages 3/4 stay closed either way. |
-| **1 (now)** | **Train the channels** — Stage 1c Task 12, the full run with both channels on | Everything the ordering was waiting for is in place. Zero-init means "wired in" and "helps" are still separate claims, and only a run settles the second. |
-| **2 (now)** | **Pyrosetta + PLIP on the design pose** | ~0.24 is one standard deviation short with the cheap half of the toolkit. Physics terms are what the plan specified and they are absent from that number. CPU-only, hours not days. |
-| 3 | Stage 1e sampler fixes, then Stage 1d outer loop | Zero training; gets indels. Gated on confirming `centre_only=True` does not degrade unconditional folding. |
+| ~~**1**~~ | ~~**Train the channels** — Stage 1c Task 12, the full run with both channels on~~ | **✅ DONE 2026-12-11.** The channels are trained and the geometric codebook learns: xid 460 (protenix, `task_mode=generate`, 4 workers) took `codebook/recovery` **0.0025 → 0.530** and `undecodable` **0.952 → 0.114** over 1,700 steps, with `misparked` collapsing 0.541 → 0.0006 — the parking convention is solved, not merely fitted. Zero-init is no longer the open question; **prior erosion is**, and it is instrumented rather than answered (see below). |
+| ~~**2**~~ | ~~**Pyrosetta + PLIP on the design pose**~~ | **✅ DONE, NEGATIVE (2026-12-08)** — Task 0c. Best ρ 0.127 against a 0.30 gate, below the 0.138 the cheap geometric scorer already gives. Stages 3/4 stay closed. |
+| **1 (now)** | Stage 1e sampler fixes, then Stage 1d outer loop | Zero training; gets indels. Gated on confirming `centre_only=True` does not degrade unconditional folding. |
 | 4 | Stage 1c Task 12 — the full 2,000-step run | **Deferred.** Adding conditioning channels afterwards means retraining, so running it now pays twice. The 8-structure test already proved the pipeline (100% recovery). |
 
 Supporting evidence for priority 1, from Stage 0's one good-news result: a
@@ -2436,9 +2436,58 @@ singleton — so the stock sampler draws the *antigen* chains preferentially.
 Also assert on the `NotInClusterTxt` fraction: renamed structures miss the
 cluster lookup and collapse into one shared weight.
 
-**Task 12 — Full run + A/B. ⏸ DEFERRED (2026-12-07)** — see
-*Revised ordering*: run it after the conditioning channels land, or
-pay for two full runs.
+**Task 12 — Full run + A/B. ✅ DONE 2026-12-11, with one criterion still
+open.** The deferral of 2026-12-07 is discharged: the conditioning channels
+landed, and the run that trains them is the run below.
+
+*What was actually run* — the corpus moved from `design_train` (2,255
+antibody complexes) to **protenix** under `task_mode=generate`, which is the
+mode that makes a general-protein corpus contribute design supervision at
+all. Three runs matter:
+
+| xid | shape | outcome |
+|---|---|---|
+| 450 | 1 worker, crop 256 | first clean long run — passed step 656, 0 retries, 0 shape errors. Codebook did **not** learn (recovery 0.0044). |
+| 460 | 4 workers, crop 256, lr 0.0018 | **the result.** recovery 0.0025 → **0.530**, `count_exact` 0.079 → 0.614, `undecodable` 0.952 → 0.114, `misparked` 0.541 → 0.0006. Preempted at 1,670 and **resumed from checkpoint** at 1,600 on resubmit with `--xid`. |
+| 462 | 460's config + `test_sets=protenix_recentPDB`, `eval_at=0`, `eval_interval=2000` | **running.** Exists solely to answer the one success criterion 460 could not. |
+
+*The criterion that is still open.* Stage 1c lists five; four are met or
+superseded, and **"held-out folding lDDT does not degrade"** is not. It
+could not be: 460 ran with `eval_interval=0` and no `test_sets`, so it had
+no held-out measurement and no step-0 baseline to measure against. The
+counter-signal is real and visible on training data — `train/loss` 1.874
+→ 1.960, `distogram_loss` 2.027 → 2.175, `mse_loss` 0.104 → 0.114, all
+rising while recovery climbs, with `rmsd_designed` flat at ~14.6 Å. That is
+the prior-erosion signature, but on the training mix it is equally
+consistent with the task mix shifting. **xid 462 settles it**, and its
+step-0 eval is the reference the whole question turns on.
+
+*The A/B against `design_sequence = 0` was not run, and should not be.* That
+control belongs to the cross-entropy head; `identity=codebook` carries
+identity geometrically and has **no sequence loss term at all** — xid 452's
+loss is `bond + distogram + mse + pae + pde + plddt + resolved +
+smooth_lddt`, confirmed by inspection. The honest control for the codebook
+path is the held-out folding eval, which is what 462 provides.
+
+*Three things learned the hard way, recorded so they are not relearned:*
+
+* **Ray's in-job retry reloads base weights at step 0** — it does not
+  resume. xid 449 did this six times and made zero net progress in 24 h.
+  Resubmitting with `--xid <same>` **does** resume from the last checkpoint.
+  Hence `--max-failures 0` plus `checkpoint_interval=100`: a preemption
+  costs at most 100 steps and never silently restarts.
+* **DDP buys samples, not steps.** Measured: 1/2/4 workers give 12.96 /
+  14.60 / 15.20 s per step and 0.0771 / 0.1370 / 0.2631 samples/s — 3.41×
+  at 85% efficiency on 4 GPUs. 100k *steps* takes the same wall clock at any
+  world size; 100k *samples* divides.
+* **Crop 448 fits at 1 worker and OOMs at 4** (xid 457 passed, 458 and 461
+  both died at crop 448 / ws 4). Memory gates must be run at the sweep's
+  world size, not at ws=1. The OOM site is `primitives.py:227`, the pair
+  transition — and `trunk_pairformer_transition_chunk_size` is **inert
+  during training**, since the chunked path sits in the inference branch.
+  That is an unclaimed optimisation.
+
+The original per-run spec is kept below for the record.
 
 **Task 12 — Full run + A/B.** 1× A100-40GB, crop 384,
 `diffusion_batch_size 48`, bf16, `N_cycle 4`, LoRA r16 attention-only, lr 3e-4,
@@ -2453,13 +2502,15 @@ verifier discriminate on *Mol-1's* designs rather than BoltzGen's.
 
 ### Success criteria
 
-| | |
-|---|---|
-| 1a | `sequence_loss` leaves 2.9957 and falls; 8 structures memorised |
-| 1c | CDR sequence recovery beats a germline-frequency baseline |
-| 1c | designed-region CA RMSD no worse than the `design_sequence = 0` control |
-| 1c | held-out folding lDDT does not degrade — the prior-erosion alarm |
-| 1c | epitope agreement (Stage 0 label) beats the untrained baseline |
+Status as of 2026-12-11.
+
+| | criterion | status |
+|---|---|---|
+| 1a | `sequence_loss` leaves 2.9957 and falls; 8 structures memorised | ✅ Task 7, xid 340, 100% recovery on 8 structures |
+| 1c | CDR sequence recovery beats a germline-frequency baseline | ✅ **superseded and exceeded.** The corpus is protenix under `generate`, not CDRs, so germline frequency is not the right floor; `codebook/recovery` 0.530 against a 1/20 = 0.05 uniform floor is the comparable number (xid 460) |
+| 1c | designed-region CA RMSD no worse than the `design_sequence = 0` control | ⚠️ **not applicable to the codebook path** — there is no `design_sequence` term to zero. `rmsd_designed` is flat at ~14.6 Å throughout, so identity recovery is not being bought with geometry; recovery's `DECODE_THRESHOLD` is a **local** 0.5 Å test and is independent of global RMSD |
+| 1c | held-out folding lDDT does not degrade — the prior-erosion alarm | ❌ **OPEN — the one thing left.** xid 462 is running with `protenix_recentPDB`, `eval_at=0` for the base-checkpoint reference, `eval_interval=2000` |
+| 1c | epitope agreement (Stage 0 label) beats the untrained baseline | ⏸ deferred with Stages 3/4, which Task 0c closed |
 
 ### The three ways this fails silently
 

@@ -30,6 +30,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
+from mol.data.constants import STD_RESIDUES
 from mol.design.cdr import as_int
 
 __all__ = ["DesignTask", "AbselectorTask", "GenerateTask", "task_for",
@@ -147,7 +148,10 @@ def _design_span(
     WHY PROTEIN AND RESOLVED ONLY
     -----------------------------
     A designed residue becomes ``UNK`` and is graded against an amino acid,
-    so a nucleic or ligand chain cannot carry one. A residue is excluded
+    so a nucleic or ligand chain cannot carry one, and neither can a
+    MODIFIED one: ``mol_type == "protein"`` is true of MLY, KCX and SEP,
+    but they are off the standard list, carry no codeword, and are
+    tokenised per ATOM rather than per residue. A residue is excluded
     unless EVERY one of its atoms is resolved: an unresolved atom has no
     coordinate to erase and no target to score, and under the codebook a
     residue that is only partly real cannot be padded to 14 slots at all.
@@ -189,6 +193,26 @@ def _design_span(
     pool = np.asarray(eligible, dtype=bool).copy()
     if "mol_type" in categories:
         pool &= np.asarray(atom_array.mol_type).astype(str) == "protein"
+    # STANDARD RESIDUES ONLY, and `mol_type == "protein"` does NOT imply it.
+    # A modified amino acid -- MLY (methylated LYS), KCX (carbamylated LYS),
+    # SEP (phosphoserine), ORN, PHI, SAR, CSO ... -- is protein, is resolved,
+    # and is tokenised ONE TOKEN PER ATOM precisely because it is not on the
+    # standard list. Two things then go wrong at once:
+    #
+    #   * the codebook has 20 codewords and the residue matches none of them,
+    #     so `build_gather` drops it into `plan.undesignable` and the model is
+    #     asked to recover an identity that is not in the answer set;
+    #   * `blank_sample` moves the distogram representative onto the residue's
+    #     CA, which is right for ONE token and leaves every OTHER atom-token of
+    #     that residue with no representative at all. The confidence head then
+    #     gets fewer representatives than tokens and dies with a shape error
+    #     (`confidence.py:224`, "size of tensor a (384) must match b (378)").
+    #
+    # xid 449 hit this on ~2% of protenix samples, crashed at the same step
+    # every restart, and burned a day making no progress. `design_train` never
+    # showed it because CDR residues are canonical.
+    pool &= np.isin(np.asarray(atom_array.res_name).astype(str),
+                    list(STD_RESIDUES))
 
     chains = np.asarray(atom_array.chain_id).astype(str)
     seq_ids = as_int(atom_array.label_seq_id)

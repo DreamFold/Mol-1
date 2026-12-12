@@ -83,8 +83,10 @@ end. Taking "the first five" would therefore hand GLY a different atom from
 everyone else, and GLY is 10.9% of CDR residues -- far too common to skip.
 
 Dropping CB costs one thing: the distogram representative atom is CB for
-standard residues, so it has to move to CA for blanked ones. That is not a
-new code path -- CA is already the convention for GLY.
+standard residues, so it has to move for blanked ones. It moves to the
+TOKEN'S CENTRE ATOM, which is CA for a standard residue -- not a new code
+path, CA is already the convention for GLY -- and is the atom itself for a
+modified residue, which the tokenizer splits one token per atom.
 
 SAFE TO MUTATE
 --------------
@@ -638,9 +640,32 @@ def blank_sample(
                 reference[in_window & (names == atom_name)] = xyz
             atom_array.set_annotation("ref_pos", reference)
 
+        # PER TOKEN, NOT PER RESIDUE. Writing the representative onto "the
+        # atom named CA" assumes one token per residue, which holds for the
+        # 20 standard amino acids and FAILS for a modified one: those are
+        # tokenised one token per ATOM, so clearing `in_window` stripped the
+        # representative off every atom-token and only the token holding CA
+        # got one back. The rest reached the confidence head with none, and
+        # `confidence.py:224` died on 384 tokens against 378 representatives
+        # -- xid 449, ~2% of protenix samples, the same step every restart.
+        #
+        # The token's CENTRE atom is the right anchor: it is CA for a
+        # standard residue, so this is value-for-value what the old line did
+        # there, and it is the atom itself for a per-atom token. It also
+        # restores the parser's own invariant by construction --
+        # `parser.py:837` asserts `centre_atom_mask.sum() ==
+        # distogram_rep_atom_mask.sum()`, which is exactly one representative
+        # per token.
+        #
+        # `_design_span` now refuses modified residues outright, so under
+        # `generate` this should never fire. It stays because the CDR path
+        # does NOT filter them: a modified residue inside a CDR window would
+        # reach here through `loop_design`.
         rep = np.asarray(atom_array.distogram_rep_atom_mask).copy()
         rep[in_window] = 0
-        rep[in_window & (np.asarray(atom_array.atom_name).astype(str) == "CA")] = 1
+        centre_of = np.array([int(t.centre_atom_index) for t in token_array],
+                             dtype=int)
+        rep[centre_of[in_window[centre_of]]] = 1
         atom_array.set_annotation("distogram_rep_atom_mask", rep)
 
     # --- apply ---------------------------------------------------------------
